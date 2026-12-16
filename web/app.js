@@ -27,6 +27,25 @@ const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart
 const sha256 = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 const randId = () => hex(crypto.getRandomValues(new Uint8Array(8)));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// The progress ring around a device you're sending to. Its box is a fixed 80×80 px centred on the 68 px
+// avatar (see .avatar .ring in style.css), and the arc is drawn in the same 80-unit space, so the ring
+// sits exactly on the avatar in every browser. The arc starts at 12 o'clock and is hidden at rest, so a
+// zero-length round cap never shows as a stray dot.
+const RING_R = 37, RING_C = 2 * Math.PI * RING_R;
+const RING = `<svg class="ring" viewBox="0 0 80 80" width="80" height="80" aria-hidden="true"><circle class="track" cx="40" cy="40" r="${RING_R}"/><circle class="arc" cx="40" cy="40" r="${RING_R}" transform="rotate(-90 40 40)" stroke-dasharray="${RING_C.toFixed(2)}" stroke-dashoffset="${RING_C.toFixed(2)}"/></svg>`;
+// Things leave the screen the way they arrived instead of vanishing: a short fade-and-drop, then
+// removed. Ids are taken off first so nothing finds the element while it goes.
+const motionOff = () => !window.matchMedia || window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.classList.contains("away");
+function leave(el, frames, ms = 200) {
+  if (!el || el._leaving) return;
+  el._leaving = true;
+  el.removeAttribute("id");
+  delete el.dataset.id; delete el.dataset.tid;
+  el.style.pointerEvents = "none";
+  if (!el.isConnected || motionOff() || !el.animate) return el.remove();
+  el.animate(frames || [{ opacity: 1 }, { opacity: 0, transform: "translateY(6px) scale(.97)" }],
+    { duration: ms, easing: "cubic-bezier(.4, 0, 1, 1)", fill: "forwards" }).onfinish = () => el.remove();
+}
 const fmtSize = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cleanName = (n) => String(n || "file").replace(/[\/\\:\u0000-\u001f]/g, "_").replace(/^\.+/, "").slice(0, 180) || "file";
@@ -1348,8 +1367,8 @@ function cancelTx(t) {
 }
 
 // ---------- notifications & native bridge ----------
-function notify(tag, title, body, actions) {
-  if (native) return native.postMessage({ op: "notify", tag, title, body, actions: !!actions });
+function notify(tag, title, body, actions, extra) {
+  if (native) return native.postMessage(Object.assign({ op: "notify", tag, title, body, actions: !!actions }, extra || {}));
   if (document.hidden && "Notification" in window && Notification.permission === "granted") {
     const n = new Notification(title, { body, tag, icon: "/icon-192.png" });
     n.onclick = () => { window.focus(); n.close(); };
@@ -1530,14 +1549,14 @@ function render() {
   const box = $("#peers");
   const ids = new Set(S.peers.concat(S.offline || []).map((p) => p.id));
   const fresh = [];
-  for (const el of [...box.children]) if (!ids.has(el.dataset.id)) el.remove();
+  for (const el of [...box.children]) if (!el._leaving && !ids.has(el.dataset.id)) leave(el, [{ opacity: 1 }, { opacity: 0, transform: "scale(.6) translateY(10px)" }], 240);
   const ordered = byFavorite(S.peers).concat(byFavorite(S.offline || []));
   for (const p of ordered) {
     let el = box.querySelector(`[data-id="${p.id}"]`);
     const paired = (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) || p.mine;
     const fav = isFav(p.id);
     const off = !!p.offline;
-    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind)}<svg class="ring" viewBox="0 0 82 82"><circle class="track" cx="41" cy="41" r="38"/><circle class="arc" cx="41" cy="41" r="38" transform="rotate(-90 41 41)" stroke-dasharray="238.8" stroke-dashoffset="238.8"/></svg></div>
+    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind)}${RING}</div>
       <div class="name">${esc(p.name)}</div><div class="tag ${off ? "" : paired ? "paired" : ""}">${off ? "Offline" : paired ? "My device" : "Nearby"}</div>`;
     if (!el) {
       el = document.createElement("button");
@@ -1700,8 +1719,12 @@ function renderRing(t) {
   if (!el) return;
   const active = ["waiting", "connecting", "sending", "finishing", "paused", "reconnecting"].includes(t.state);
   const frac = active ? (t.total ? shownDone(t) / t.total : 0) : 0;
-  el.parentNode.classList.toggle("on", active);
-  el.style.strokeDashoffset = String(238.8 * (1 - (t.state === "waiting" ? 0.04 : frac)));
+  const ring = el.parentNode;
+  ring.classList.toggle("on", active);
+  // Waiting for the other side to accept: a short arc chases round the avatar instead of sitting still.
+  ring.classList.toggle("wait", active && (t.state === "waiting" || t.state === "connecting" || t.state === "reconnecting") && frac === 0);
+  ring.classList.toggle("paused", t.state === "paused");
+  el.style.strokeDashoffset = String(RING_C * (1 - Math.min(1, Math.max(0, frac))));
 }
 
 // What a transfer is, and one plain sentence about where it stands.
@@ -1740,7 +1763,7 @@ function txIcon(t) {
 function renderTxList() {
   const box = $("#transfers");
   const tids = new Set(S.tx.keys());
-  for (const el of [...box.children]) if (!tids.has(el.dataset.tid)) el.remove();
+  for (const el of [...box.children]) if (!el._leaving && !tids.has(el.dataset.tid)) leave(el, [{ opacity: 1 }, { opacity: 0, transform: "translateX(14px)" }], 220);
   for (const t of [...S.tx.values()].reverse()) renderTx(t);
 }
 
@@ -2092,7 +2115,7 @@ function toast(msg) {
   d.className = "toast";
   d.textContent = msg;
   document.body.appendChild(d);
-  setTimeout(() => d.remove(), 2200);
+  setTimeout(() => leave(d, [{ opacity: 1, transform: "translateX(-50%)" }, { opacity: 0, transform: "translate(-50%, -8px) scale(.96)" }], 220), 2400);
 }
 
 // ----- sheets -----
@@ -2107,6 +2130,7 @@ function openSheet(html, onClose) {
   $("#sheetBody").innerHTML = head + html;
   $("#sheet").classList.toggle("settings-open", inSet);
   $("#sheet .card").classList.toggle("settings", inSet);
+  $("#sheet .card").classList.remove("asking");
   $("#sheet").hidden = false;
   sheetOnClose = onClose || null;
   if (head) $("#pgBack").onclick = () => { const f = sheetOnClose; sheetOnClose = null; if (f) f(); showSettings(); };
@@ -2118,7 +2142,16 @@ function closeSheet() {
   if (f) f();
   if (sheetGen !== gen) return; // the handler opened another sheet
   S.inSettings = false;
-  $("#sheet").hidden = true;
+  const sheet = $("#sheet");
+  if (!sheet.hidden && !motionOff()) {
+    const ghost = sheet.cloneNode(true);
+    ghost.querySelectorAll("[id]").forEach((x) => x.removeAttribute("id"));
+    ghost.classList.add("leaving");
+    ghost.setAttribute("aria-hidden", "true");
+    sheet.after(ghost);
+    leave(ghost, [{ opacity: 1 }, { opacity: 0 }], 200);
+  }
+  sheet.hidden = true;
   $("#sheetBody").innerHTML = "";
 }
 $("#sheet").addEventListener("click", (e) => { if (e.target.id === "sheet") closeSheet(); });
@@ -2221,20 +2254,69 @@ function offlineDevice(p) {
 }
 
 const prompts = new Set();
+// What kind of thing a file is, for the glyph and colour on request cards (here and in the Mac and
+// Windows apps, which get the same `kind`).
+const FILE_KINDS = {
+  photo: { label: "Photo", d: "M4.5 6.5a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2zM4.5 16l4.2-4.2a1.5 1.5 0 0 1 2.1 0L16 17m-2.5-2.5 1.7-1.7a1.5 1.5 0 0 1 2.1 0l2.2 2.2M15 9.25a1.25 1.25 0 1 0 0-.01" },
+  video: { label: "Video", d: "M4 7.5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 10.5l4-2.5v8l-4-2.5" },
+  audio: { label: "Audio", d: "M9 17.5V6l10-2v11.5M9 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 15.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z" },
+  doc: { label: "Document", d: "M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-10zM14 3.5v5h5M8.5 13h7M8.5 16.5h5" },
+  archive: { label: "Archive", d: "M4 7.5h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM3 4.5h18v3H3zM10 11.5h4" },
+  folder: { label: "Folder", d: "M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" },
+  text: { label: "Text", d: "M5 6.5h14M5 10.5h14M5 14.5h9M5 18.5h6" },
+  link: { label: "Link", d: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" },
+  file: { label: "File", d: "M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-10zM14 3.5v5h5" },
+  many: { label: "Files", d: "M8 7.5V5.5a2 2 0 0 1 2-2h6l4 4v9a2 2 0 0 1-2 2h-2M4 10.5a2 2 0 0 1 2-2h5l4 4v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" },
+};
+function fileKind(i) {
+  if (i.text) return /^https?:\/\/\S+$/i.test(String(i.name || "").trim()) ? "link" : "text";
+  const ty = String(i.type || ""), ext = (String(i.name || "").split(".").pop() || "").toLowerCase();
+  if (/^image\//.test(ty) || /^(heic|heif|jpe?g|png|gif|webp|avif|bmp|tiff?|raw|dng|cr2|nef|arw)$/.test(ext)) return "photo";
+  if (/^video\//.test(ty) || /^(mp4|mov|m4v|mkv|webm|avi|hevc|3gp)$/.test(ext)) return "video";
+  if (/^audio\//.test(ty) || /^(mp3|m4a|wav|flac|aac|ogg|opus|aiff?)$/.test(ext)) return "audio";
+  if (/^(zip|rar|7z|tar|gz|tgz|bz2|xz|dmg|iso|apk|exe|msi|pkg)$/.test(ext)) return "archive";
+  if (/pdf|word|document|sheet|excel|presentation|powerpoint|text\//.test(ty) || /^(pdf|docx?|xlsx?|pptx?|key|pages|numbers|odt|ods|odp|rtf|txt|md|csv|epub)$/.test(ext)) return "doc";
+  return "file";
+}
+function itemsKind(items) {
+  if (topFolder(items)) return "folder";
+  const kinds = new Set(items.map(fileKind));
+  return kinds.size === 1 ? [...kinds][0] : "many";
+}
+const kindGlyph = (k) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${(FILE_KINDS[k] || FILE_KINDS.file).d}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
 function promptIncoming(t) {
   S.inSettings = false;   // a request from another device isn't a Settings page
   prompts.add(t.tid);
-  notify(t.tid, t.peer.name + " wants to send you " + describeItems(t.items), (t.total ? fmtSize(t.total) + " · " : "") + "Device " + shortId(t.peer.id), true);
+  const what = describeItems(t.items), kind = itemsKind(t.items);
+  notify(t.tid, t.peer.name + " wants to send you " + what, (t.total ? fmtSize(t.total) + " · " : "") + "Device " + shortId(t.peer.id), true,
+    { from: t.peer.name, device: t.peer.kind || "", what, kind, size: t.total ? fmtSize(t.total) : "", count: t.items.length, mine: !!t.peer.paired });
   if (!$("#sheet").hidden) return; // the transfer card has Accept/Decline too
-  const list = t.items.slice(0, 6).map((i) => `<div class="item"><span>${esc(i.text ? "Text" : i.name)}</span><span class="sub">${i.text ? "" : fmtSize(i.size)}</span></div>`).join("") +
-    (t.items.length > 6 ? `<div class="item"><span class="sub">and ${t.items.length - 6} more</span></div>` : "");
-  openSheet(`<h2>${esc(t.peer.name)} wants to send you ${esc(describeItems(t.items))}</h2>
-    <p>${t.total ? fmtSize(t.total) + ", from " : "From "}${t.peer.paired ? "one of your devices" : "device " + shortId(t.peer.id)}</p>
-    ${t.items.length > 1 ? `<div class="list">${list}</div>` : ""}${sizeNote(t)}
-    <div class="actions"><button class="btn ghost" id="dec">Decline</button><button class="btn primary" id="acc">Accept</button></div>`);
+  const one = t.items.length === 1 ? t.items[0] : null;
+  const shown = t.items.slice(0, 4);
+  const rows = one ? "" : `<div class="ask-list">${shown.map((i) => { const k = fileKind(i); return `<div class="ask-row k-${k}"><i>${kindGlyph(k)}</i><span>${esc(i.path ? i.path + "/" + i.name : i.text ? (FILE_KINDS[k].label) : i.name)}</span><small>${i.text ? "" : fmtSize(i.size)}</small></div>`; }).join("")}
+      ${t.items.length > shown.length ? `<div class="ask-more">and ${t.items.length - shown.length} more</div>` : ""}</div>`;
+  const title = one ? (one.text ? (kind === "link" ? "A link" : "Some text") : one.name) : what.replace(/^the folder /, "").replace(/^"|"$/g, "");
+  const meta = [t.total ? fmtSize(t.total) : "", one ? FILE_KINDS[kind].label : kind === "folder" ? t.items.length + (t.items.length === 1 ? " file" : " files") : ""].filter(Boolean).join(" · ");
+  openSheet(`<div class="ask">
+    <div class="ask-from">
+      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${iconFor(t.peer.kind)}</div>
+      <h2>${esc(t.peer.name)}</h2>
+      <p class="ask-sub">wants to send you</p>
+    </div>
+    <div class="ask-what k-${kind}">
+      <i class="ask-glyph">${kindGlyph(kind)}</i>
+      <span><b>${esc(title)}</b><small>${esc(meta)}</small></span>
+    </div>
+    ${rows}${sizeNote(t)}
+    <p class="ask-trust ${t.peer.paired ? "mine" : ""}">${t.peer.paired ? `${ICONS.check}One of your devices` : `Device ${shortId(t.peer.id)} · not one of yours`}</p>
+    <div class="actions ask-actions"><button class="btn ghost" id="dec">${ICONS.cross}Decline</button><button class="btn primary" id="acc">${ICONS.down}Accept</button></div>
+  </div>`);
   $("#sheet").dataset.tid = t.tid;
+  $("#sheet .card").classList.add("asking");
   $("#acc").onclick = () => accept(t, true);
   $("#dec").onclick = () => decline(t);
+  setTimeout(() => { try { $("#acc") && $("#acc").focus({ preventScroll: true }); } catch {} }, 60);
 }
 // Browsers without save-to-disk keep the whole file in memory until you tap Save.
 function sizeNote(t) {

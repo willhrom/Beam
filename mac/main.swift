@@ -115,6 +115,11 @@ final class ProgressPopup {
 
   let panel: NSPanel
   let card: Card
+  // The status badge is drawn by Beam (a disc plus a plain glyph), not an SF "….circle.fill" symbol:
+  // symbol images carry their own padding and baseline offset, so their circle never sat exactly in the
+  // middle of the breathing halo. Disc and halo now share one centre by construction.
+  let badge = NSView()
+  let disc = CAShapeLayer()
   let icon = NSImageView()
   let haloView = NSView()
   let halo = CAShapeLayer()
@@ -163,9 +168,18 @@ final class ProgressPopup {
     halo.opacity = 0
     haloView.layer?.addSublayer(halo)
 
-    icon.frame = NSRect(x: 14, y: 30, width: 34, height: 34)
-    icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 27, weight: .medium)
-    icon.wantsLayer = true
+    badge.frame = NSRect(x: 14, y: 30, width: 34, height: 34)   // centre (31, 47), the same as the halo's
+    badge.wantsLayer = true
+    disc.frame = badge.bounds
+    disc.path = CGPath(ellipseIn: badge.bounds, transform: nil)
+    disc.fillColor = blue.cgColor
+    badge.layer?.addSublayer(disc)
+    icon.frame = badge.bounds.insetBy(dx: 7, dy: 7)
+    icon.imageScaling = .scaleProportionallyDown
+    icon.imageAlignment = .alignCenter
+    icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .bold)
+    icon.contentTintColor = .white
+    badge.addSubview(icon)
     title.frame = NSRect(x: 60, y: 46, width: w - 60 - 62, height: 18)
     title.font = .systemFont(ofSize: 13, weight: .semibold)
     title.lineBreakMode = .byTruncatingMiddle
@@ -194,7 +208,7 @@ final class ProgressPopup {
     fill.addSublayer(shine)
     barView.layer?.addSublayer(fill)
 
-    let parts: [NSView] = [haloView, icon, title, percent, detail, barView]
+    let parts: [NSView] = [haloView, badge, title, percent, detail, barView]
     for part in parts { card.addSubview(part) }
     panel.contentView = card
     card.onClick = { [weak self] in
@@ -220,11 +234,15 @@ final class ProgressPopup {
     title.stringValue = newTitle
     detail.stringValue = newDetail
     percent.stringValue = ended ? "" : "\(Int(fraction * 100))%"
-    let symbol = state == "done" ? "checkmark.circle.fill" : state == "failed" ? "exclamationmark.circle.fill"
-      : state == "paused" ? "pause.circle.fill" : dir == "out" ? "arrow.up.circle.fill" : "arrow.down.circle.fill"
+    let symbol = state == "done" ? "checkmark" : state == "failed" ? "exclamationmark"
+      : state == "paused" ? "pause.fill" : dir == "out" ? "arrow.up" : "arrow.down"
     icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-    let tint: NSColor = state == "done" ? .systemGreen : state == "failed" ? .systemRed : state == "paused" ? .secondaryLabelColor : blue
-    icon.contentTintColor = tint
+    let tint: NSColor = state == "done" ? .systemGreen : state == "failed" ? .systemRed : state == "paused" ? .systemGray : blue
+    CATransaction.begin()
+    CATransaction.setAnimationDuration(calm ? 0 : 0.25)
+    disc.fillColor = tint.cgColor
+    halo.strokeColor = tint.cgColor
+    CATransaction.commit()
 
     // The bar glides to its new length.
     CATransaction.begin()
@@ -264,7 +282,7 @@ final class ProgressPopup {
     }
 
     if state != shownState {
-      if state == "done" || state == "failed" { pop(icon) }
+      if state == "done" || state == "failed" { pop(badge) }
       if state == "failed" { shake() }
       shownState = state
     }
@@ -349,8 +367,11 @@ final class ProgressPopup {
 }
 
 /// "Someone wants to send you something" cards. While Beam's window isn't in front, each request
-/// drops down from the top-right corner with Accept and Decline, and stays until it's answered
+/// slides in from the top-right corner with Accept and Decline, and stays until it's answered
 /// (or the sender gives up). Several requests stack downwards.
+///
+/// Layout (same as the Windows card and the web sheet): who's sending (their device in a gradient disc
+/// with a slow ripple), what (a tile coloured by kind of file, with the name and size), then the answers.
 final class RequestCards: NSObject {
   final class Card {
     let tag: String
@@ -358,12 +379,68 @@ final class RequestCards: NSObject {
     var answered = false
     init(tag: String, panel: NSPanel) { self.tag = tag; self.panel = panel }
   }
+
+  /// A rounded, flat button that lights up under the pointer. Primary = Beam blue; otherwise quiet,
+  /// turning red on hover (it's Decline).
+  final class PillButton: NSButton {
+    var primary = false
+    var hovering = false { didSet { look() } }
+    override var isHighlighted: Bool { didSet { look() } }
+    let blue = NSColor(red: 0.18, green: 0.42, blue: 1, alpha: 1)
+    let red = NSColor(red: 1, green: 0.48, blue: 0.48, alpha: 1)
+
+    func setUp(title: String, symbol: String, primary: Bool) {
+      self.primary = primary
+      self.title = title
+      isBordered = false
+      wantsLayer = true
+      layer?.cornerRadius = 9
+      layer?.masksToBounds = false
+      image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+      imagePosition = .imageLeading
+      imageHugsTitle = true
+      focusRingType = .none
+      look()
+    }
+
+    func look() {
+      let fg: NSColor = primary ? .white : (hovering ? red : NSColor(white: 0.93, alpha: 1))
+      attributedTitle = NSAttributedString(string: " " + title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: fg])
+      contentTintColor = fg
+      guard let l = layer else { return }
+      if primary {
+        let base = hovering ? NSColor(red: 0.29, green: 0.5, blue: 1, alpha: 1) : blue
+        l.backgroundColor = (isHighlighted ? base.blended(withFraction: 0.15, of: .black) ?? base : base).cgColor
+        l.borderWidth = 0
+        l.shadowColor = blue.cgColor
+        l.shadowOpacity = hovering ? 0.55 : 0.35
+        l.shadowRadius = hovering ? 9 : 6
+        l.shadowOffset = CGSize(width: 0, height: -2)
+      } else {
+        l.backgroundColor = (hovering ? red.withAlphaComponent(isHighlighted ? 0.16 : 0.09) : NSColor(white: 1, alpha: isHighlighted ? 0.1 : 0.05)).cgColor
+        l.borderWidth = 1
+        l.borderColor = (hovering ? red.withAlphaComponent(0.45) : NSColor(white: 1, alpha: 0.12)).cgColor
+      }
+    }
+
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      for a in trackingAreas { removeTrackingArea(a) }
+      addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+  }
+
   var cards: [Card] = []
   let onAnswer: (String, String) -> Void
   let onOpen: () -> Void
   var calm: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   let blue = NSColor(red: 0.36, green: 0.78, blue: 1, alpha: 1)
-  let w: CGFloat = 340, h: CGFloat = 112, gap: CGFloat = 10
+  let beamBlue = NSColor(red: 0.18, green: 0.42, blue: 1, alpha: 1)
+  let w: CGFloat = 368, h: CGFloat = 140, gap: CGFloat = 10
 
   init(onAnswer: @escaping (String, String) -> Void, onOpen: @escaping () -> Void) {
     self.onAnswer = onAnswer
@@ -378,7 +455,43 @@ final class RequestCards: NSObject {
     return NSRect(x: area.maxX - w - 16, y: area.maxY - 12 - h - CGFloat(i) * (h + gap), width: w, height: h)
   }
 
-  func show(tag: String, title: String, body: String) {
+  static func deviceSymbol(_ kind: String) -> String {
+    switch kind {
+    case "android", "iphone": return "iphone"
+    case "ipad": return "ipad"
+    case "mac", "chromebook": return "laptopcomputer"
+    case "windows": return "desktopcomputer"
+    default: return "globe"
+    }
+  }
+
+  /// Glyph and colour for a kind of file (the page sends `kind`, see fileKind() in app.js).
+  static func kindLook(_ kind: String) -> (String, NSColor) {
+    switch kind {
+    case "photo": return ("photo", NSColor(red: 0.36, green: 0.78, blue: 1, alpha: 1))
+    case "video": return ("video", NSColor(red: 0.71, green: 0.61, blue: 1, alpha: 1))
+    case "audio": return ("music.note", NSColor(red: 1, green: 0.62, blue: 0.42, alpha: 1))
+    case "doc": return ("doc.text", NSColor(red: 0.56, green: 0.69, blue: 1, alpha: 1))
+    case "archive": return ("archivebox", NSColor(red: 1, green: 0.82, blue: 0.4, alpha: 1))
+    case "folder": return ("folder", NSColor(red: 0.29, green: 0.87, blue: 0.6, alpha: 1))
+    case "text": return ("text.alignleft", NSColor(red: 0.71, green: 0.76, blue: 0.84, alpha: 1))
+    case "link": return ("link", NSColor(red: 0.36, green: 0.78, blue: 1, alpha: 1))
+    case "many": return ("doc.on.doc", NSColor(red: 0.56, green: 0.69, blue: 1, alpha: 1))
+    default: return ("doc", NSColor(red: 0.71, green: 0.76, blue: 0.84, alpha: 1))
+    }
+  }
+
+  func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
+    let l = NSTextField(labelWithString: text)
+    l.font = .systemFont(ofSize: size, weight: weight)
+    l.textColor = color
+    l.lineBreakMode = .byTruncatingTail
+    l.maximumNumberOfLines = 1
+    return l
+  }
+
+  /// `info` is the page's notify message: from, device, what, kind, size, mine (all optional).
+  func show(tag: String, title: String, body: String, info: [String: Any] = [:]) {
     if has(tag) { return }
     let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
     panel.level = .statusBar
@@ -399,38 +512,142 @@ final class RequestCards: NSObject {
     v.layer?.cornerRadius = 16
     v.layer?.masksToBounds = true
     v.layer?.borderWidth = 1
-    v.layer?.borderColor = blue.withAlphaComponent(0.35).cgColor
+    v.layer?.borderColor = blue.withAlphaComponent(0.3).cgColor
 
-    let icon = NSImageView(frame: NSRect(x: 14, y: h - 48, width: 34, height: 34))
-    icon.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: nil)
-    icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 27, weight: .medium)
-    icon.contentTintColor = blue
-    let t = NSTextField(wrappingLabelWithString: title)
-    t.frame = NSRect(x: 58, y: h - 50, width: w - 72, height: 38)
-    t.font = .systemFont(ofSize: 13, weight: .semibold)
-    t.maximumNumberOfLines = 2
-    t.lineBreakMode = .byTruncatingTail
-    let b = NSTextField(labelWithString: body)
-    b.frame = NSRect(x: 58, y: h - 68, width: w - 72, height: 16)
-    b.font = .systemFont(ofSize: 11.5)
-    b.textColor = .secondaryLabelColor
-    b.lineBreakMode = .byTruncatingTail
+    // A faint blue wash from the top-left corner, so the card glows instead of sitting flat.
+    let wash = NSView(frame: v.bounds)
+    wash.wantsLayer = true
+    let g = CAGradientLayer()
+    g.frame = wash.bounds
+    g.colors = [blue.withAlphaComponent(0.14).cgColor, NSColor.clear.cgColor]
+    g.startPoint = CGPoint(x: 0, y: 1)
+    g.endPoint = CGPoint(x: 0.7, y: 0.2)
+    wash.layer?.addSublayer(g)
+    v.addSubview(wash)
 
-    let decline = NSButton(title: "Decline", target: nil, action: nil)
-    decline.bezelStyle = .rounded
-    decline.frame = NSRect(x: w - 14 - 96 - 8 - 96, y: 12, width: 96, height: 30)
-    let accept = NSButton(title: "Accept", target: nil, action: nil)
-    accept.bezelStyle = .rounded
-    accept.bezelColor = NSColor(red: 0.18, green: 0.42, blue: 1, alpha: 1)
+    let m: CGFloat = 16
+    let from = (info["from"] as? String) ?? ""
+    let rich = !from.isEmpty
+
+    // Who: the sender's device in a gradient disc, with a slow ripple while the card waits.
+    let d: CGFloat = 44
+    let discFrame = NSRect(x: m, y: h - m - d, width: d, height: d)
+    let who = NSView(frame: discFrame.insetBy(dx: -16, dy: -16))
+    who.wantsLayer = true
+    let local = CGRect(x: 16, y: 16, width: d, height: d)
+    if !calm {
+      for i in 0..<2 {
+        let wave = CAShapeLayer()
+        wave.frame = local
+        wave.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: d, height: d), transform: nil)
+        wave.fillColor = nil
+        wave.strokeColor = blue.cgColor
+        wave.lineWidth = 1.4
+        wave.opacity = 0
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 1
+        grow.toValue = 1.6
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.5
+        fade.toValue = 0
+        let group = CAAnimationGroup()
+        group.animations = [grow, fade]
+        group.duration = 2.4
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+        group.repeatCount = .infinity
+        group.beginTime = CACurrentMediaTime() + 0.5 + Double(i) * 1.2
+        group.fillMode = .backwards
+        wave.add(group, forKey: "wave")
+        who.layer?.addSublayer(wave)
+      }
+    }
+    let discLayer = CAGradientLayer()
+    discLayer.frame = local
+    discLayer.cornerRadius = d / 2
+    discLayer.colors = [beamBlue.cgColor, blue.cgColor]
+    discLayer.startPoint = CGPoint(x: 0, y: 1)
+    discLayer.endPoint = CGPoint(x: 1, y: 0)
+    discLayer.borderWidth = 1
+    discLayer.borderColor = NSColor(white: 1, alpha: 0.28).cgColor
+    who.layer?.addSublayer(discLayer)
+    let devIcon = NSImageView(frame: NSRect(x: local.minX + 11, y: local.minY + 11, width: d - 22, height: d - 22))
+    devIcon.image = NSImage(systemSymbolName: Self.deviceSymbol((info["device"] as? String) ?? ""), accessibilityDescription: nil)
+    devIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+    devIcon.imageScaling = .scaleProportionallyDown
+    devIcon.contentTintColor = .white
+    who.addSubview(devIcon)
+    v.addSubview(who)
+
+    let left = m + d + 14, textW = w - left - m
+    if rich {
+      let mine = (info["mine"] as? Bool) ?? false
+      let name = label(from, size: 14, weight: .semibold)
+      name.frame = NSRect(x: left, y: h - m - 19, width: textW, height: 19)
+      let sub = label(mine ? "One of your devices · wants to send you" : "wants to send you", size: 12,
+                      color: mine ? NSColor(red: 0.29, green: 0.87, blue: 0.6, alpha: 0.85) : .secondaryLabelColor)
+      sub.frame = NSRect(x: left, y: h - m - 37, width: textW, height: 16)
+
+      // What: a tile with a glyph coloured by kind, the name, and the size on the right.
+      let (glyph, tint) = Self.kindLook((info["kind"] as? String) ?? "")
+      let chip = NSView(frame: NSRect(x: left - 2, y: h - m - 74, width: textW + 2, height: 30))
+      chip.wantsLayer = true
+      chip.layer?.cornerRadius = 8
+      chip.layer?.backgroundColor = NSColor(white: 1, alpha: 0.055).cgColor
+      chip.layer?.borderWidth = 1
+      chip.layer?.borderColor = NSColor(white: 1, alpha: 0.09).cgColor
+      let gbox = NSView(frame: NSRect(x: 4, y: 4, width: 22, height: 22))
+      gbox.wantsLayer = true
+      gbox.layer?.cornerRadius = 6
+      gbox.layer?.backgroundColor = tint.withAlphaComponent(0.16).cgColor
+      let gi = NSImageView(frame: gbox.bounds.insetBy(dx: 4, dy: 4))
+      gi.image = NSImage(systemSymbolName: glyph, accessibilityDescription: nil)
+      gi.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+      gi.imageScaling = .scaleProportionallyDown
+      gi.contentTintColor = tint
+      gbox.addSubview(gi)
+      chip.addSubview(gbox)
+      let sizeText = (info["size"] as? String) ?? ""
+      let size = label(sizeText, size: 11.5, color: .secondaryLabelColor)
+      size.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+      size.alignment = .right
+      size.sizeToFit()
+      let sw = sizeText.isEmpty ? 0 : size.frame.width
+      size.frame = NSRect(x: chip.frame.width - 8 - sw, y: 7, width: sw, height: 16)
+      var what = (info["what"] as? String) ?? ""
+      if what.hasPrefix("the folder \"") { what = String(what.dropFirst(12)) }
+      what = what.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+      let whatLabel = label(what, size: 12.5, weight: .medium)
+      whatLabel.lineBreakMode = .byTruncatingMiddle
+      whatLabel.frame = NSRect(x: 34, y: 7, width: chip.frame.width - 34 - 12 - sw, height: 16)
+      chip.addSubview(whatLabel)
+      chip.addSubview(size)
+      for part in [name, sub, chip] as [NSView] { v.addSubview(part) }
+    } else {
+      // An older page sent just a sentence: show it as before.
+      let t = NSTextField(wrappingLabelWithString: title)
+      t.frame = NSRect(x: left, y: h - m - 38, width: textW, height: 38)
+      t.font = .systemFont(ofSize: 13, weight: .semibold)
+      t.maximumNumberOfLines = 2
+      t.lineBreakMode = .byTruncatingTail
+      let b = label(body, size: 11.5, color: .secondaryLabelColor)
+      b.frame = NSRect(x: left, y: h - m - 58, width: textW, height: 16)
+      v.addSubview(t)
+      v.addSubview(b)
+    }
+
+    let bw: CGFloat = 100, bh: CGFloat = 32
+    let accept = PillButton(frame: NSRect(x: w - m - bw, y: 14, width: bw, height: bh))
+    accept.setUp(title: "Accept", symbol: "arrow.down", primary: true)
     accept.keyEquivalent = "\r"
-    accept.frame = NSRect(x: w - 14 - 96, y: 12, width: 96, height: 30)
+    let decline = PillButton(frame: NSRect(x: w - m - bw - 8 - bw, y: 14, width: bw, height: bh))
+    decline.setUp(title: "Decline", symbol: "xmark", primary: false)
     let open = NSButton(title: "Open Beam", target: nil, action: nil)
     open.isBordered = false
-    open.font = .systemFont(ofSize: 11.5, weight: .medium)
+    open.font = .systemFont(ofSize: 12, weight: .medium)
     open.contentTintColor = blue
-    open.frame = NSRect(x: 54, y: 16, width: 80, height: 22)
+    open.frame = NSRect(x: m - 4, y: 19, width: 84, height: 22)
 
-    for part in [icon, t, b, decline, accept, open] as [NSView] { v.addSubview(part) }
+    for part in [decline, accept, open] as [NSView] { v.addSubview(part) }
     panel.contentView = v
     let card = Card(tag: tag, panel: panel)
     accept.target = self; accept.action = #selector(tapped(_:)); accept.identifier = NSUserInterfaceItemIdentifier("accept|" + tag)
@@ -438,18 +655,18 @@ final class RequestCards: NSObject {
     open.target = self; open.action = #selector(tapped(_:)); open.identifier = NSUserInterfaceItemIdentifier("open|" + tag)
     cards.append(card)
 
-    // Drop down from just above its spot, with a little bounce.
+    // Slide in from the right edge and fade up, with one soft overshoot.
     let to = slot(cards.count - 1)
     if calm {
       panel.setFrame(to, display: true)
       panel.orderFrontRegardless()
     } else {
       panel.alphaValue = 0
-      panel.setFrame(to.offsetBy(dx: 0, dy: 34), display: true)
+      panel.setFrame(to.offsetBy(dx: 48, dy: 0), display: true)
       panel.orderFrontRegardless()
       NSAnimationContext.runAnimationGroup { ctx in
-        ctx.duration = 0.45
-        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.34, 1.5, 0.64, 1)
+        ctx.duration = 0.42
+        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 1.25, 0.5, 1)
         panel.animator().setFrame(to, display: true)
         panel.animator().alphaValue = 1
       }
@@ -477,7 +694,7 @@ final class RequestCards: NSObject {
       NSAnimationContext.runAnimationGroup({ ctx in
         ctx.duration = 0.22
         ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        p.animator().setFrame(from.offsetBy(dx: 40, dy: 0), display: true)
+        p.animator().setFrame(from.offsetBy(dx: 56, dy: 0), display: true)
         p.animator().alphaValue = 0
       }, completionHandler: { p.orderOut(nil) })
     }
@@ -485,8 +702,8 @@ final class RequestCards: NSObject {
       let to = slot(j)
       if calm { c.panel.setFrame(to, display: true) } else {
         NSAnimationContext.runAnimationGroup { ctx in
-          ctx.duration = 0.3
-          ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+          ctx.duration = 0.32
+          ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
           c.panel.animator().setFrame(to, display: true)
         }
       }
@@ -1194,7 +1411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
       let inFront = window.isVisible && NSApp.isActive && window.isKeyWindow
       if request && !inFront {
         // Beam's own drop-down card, with buttons that are always visible.
-        requests.show(tag: tag, title: title, body: body)
+        requests.show(tag: tag, title: title, body: body, info: d)
       } else if !(request && inFront) {
         notify(tag: tag, title: title, body: body, request: request)
       }

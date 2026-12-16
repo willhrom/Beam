@@ -745,19 +745,13 @@ public class MainActivity extends Activity implements Beam.Listener {
   private void showIncoming(Transfer t) {
     if (incomingDialog != null && incomingDialog.isShowing()) return;
     incomingTid = t.tid;
-    StringBuilder msg = new StringBuilder("wants to send you " + t.describe());
-    if (t.total > 0) msg.append(" (").append(fmtSize(t.total)).append(")");
-    msg.append("\n\n");
-    for (int i = 0; i < Math.min(6, t.items.size()); i++) {
-      Transfer.Item it = t.items.get(i);
-      msg.append("• ").append(it.text ? "Text" : it.name).append(it.text ? "" : "  " + fmtSize(it.size)).append('\n');
-    }
-    if (t.items.size() > 6) msg.append("and ").append(t.items.size() - 6).append(" more\n");
-    msg.append("\n").append(t.paired ? "My device" : "Device " + Crypto.shortId(t.peerId));
-    incomingDialog = Ui.dialog(this).setTitle(t.peerName).setMessage(msg.toString())
-        .setPositiveButton("Accept", (d, w) -> beam.accept(t.tid))
-        .setNegativeButton("Decline", (d, w) -> beam.decline(t.tid))
+    // Beam's own card (see IncomingCard) on a see-through dialog window, so its rounded corners show.
+    incomingDialog = Ui.dialog(this)
+        .setView(IncomingCard.build(this, t,
+            () -> { if (incomingDialog != null) incomingDialog.dismiss(); beam.accept(t.tid); },
+            () -> { if (incomingDialog != null) incomingDialog.dismiss(); beam.decline(t.tid); }))
         .setCancelable(false).create();
+    if (incomingDialog.getWindow() != null) incomingDialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
     incomingDialog.show();
     beam.main.postDelayed(new Runnable() {
       @Override public void run() {

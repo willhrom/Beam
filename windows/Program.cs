@@ -62,15 +62,24 @@ namespace Beam
                 if (files.Count > 0 || shareText != null)
                 {
                     AllowSetForegroundWindow(-1); // let the running Beam bring its "Send to…" card to the front
-                    try
+                    // Right-clicking several files starts one Beam.exe per file, all at once. The first one may
+                    // still be starting up (no pipe yet), so keep trying for a while instead of giving up.
+                    bool handed = false;
+                    var until = Environment.TickCount64 + 20000;
+                    while (!handed && Environment.TickCount64 < until)
                     {
-                        using var pipe = new NamedPipeClientStream(".", MainForm.PipeName, PipeDirection.Out);
-                        pipe.Connect(3000);
-                        using var w = new StreamWriter(pipe);
-                        foreach (var f in files) w.WriteLine(f);
-                        if (shareText != null) w.WriteLine("TEXT\t" + Convert.ToBase64String(Encoding.UTF8.GetBytes(shareText)));
+                        try
+                        {
+                            using var pipe = new NamedPipeClientStream(".", MainForm.PipeName, PipeDirection.Out);
+                            pipe.Connect(2000);
+                            using var w = new StreamWriter(pipe);
+                            foreach (var f in files) w.WriteLine(f);
+                            if (shareText != null) w.WriteLine("TEXT\t" + Convert.ToBase64String(Encoding.UTF8.GetBytes(shareText)));
+                            handed = true;
+                        }
+                        catch { Thread.Sleep(250); }
                     }
-                    catch { showSignal.Set(); } // couldn't hand it over: at least bring Beam up
+                    if (!handed) showSignal.Set(); // couldn't hand it over: at least bring Beam up
                 }
                 else showSignal.Set(); // opened from the Start menu: show Beam's window
                 return;
@@ -80,11 +89,15 @@ namespace Beam
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            bool background = Array.Exists(args, a => a == "--background") || ToastNotificationManagerCompat.WasCurrentProcessToastActivated();
+            // Started by Windows to answer the right-click menu (Beam wasn't running): stay in the tray.
+            bool menuLaunch = Array.Exists(args, a => a.Equals("-ExplorerMenu", StringComparison.OrdinalIgnoreCase) || a.Equals("-Embedding", StringComparison.OrdinalIgnoreCase));
+            bool background = menuLaunch || Array.Exists(args, a => a == "--background") || ToastNotificationManagerCompat.WasCurrentProcessToastActivated();
             if (updated) Updater.CleanUp();
             // Something to send: just the "Send to…" card, not Beam's window.
             var form = new MainForm(!background && files.Count == 0 && shareText == null);
             if (files.Count > 0 || shareText != null) form.QueueShare(files, shareText);
+            // Serve "Send with Beam" in the Windows 11 right-click menu (needs the identity package).
+            ExplorerMenu.Start(form);
             if (Array.Exists(args, a => a == "--installed"))
                 form.Balloon("Beam is installed", "Find it in the Start menu. It also starts with Windows and lives here in the tray.");
             new Thread(() =>
@@ -121,7 +134,7 @@ namespace Beam
         readonly Dictionary<string, (string sid, string rel, string final, long mtime, long ctime)> syncSaves = new();
         readonly Updater updater;
         readonly ToolStripMenuItem updateItem = new ToolStripMenuItem("Check for updates");
-        readonly ToolStripMenuItem shareItem = new ToolStripMenuItem("Add Beam to the Windows Share menu") { Visible = false };
+        readonly ToolStripMenuItem shareItem = new ToolStripMenuItem("Add Beam to the Share and right-click menus") { Visible = false };
         CoreWebView2Environment env;
         readonly List<string> shareQueue = new();
         System.Windows.Forms.Timer shareTimer;
@@ -305,7 +318,7 @@ namespace Beam
             k.SetValue("shareMenuAsked", 1);
             ShowMain();
             var answer = MessageBox.Show(this,
-                "Add Beam to the Windows Share menu?\n\nYou'll be able to send photos, videos and files to your devices straight from the Share button in Photos, File Explorer and other apps.\n\nWindows will ask for permission once.",
+                "Add Beam to the Windows Share and right-click menus?\n\nYou'll be able to send photos, videos and files to your devices straight from the Share button in Photos and other apps, and with \"Send with Beam\" at the top of File Explorer's right-click menu.\n\nWindows will ask for permission once.",
                 "Beam", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (answer == DialogResult.Yes) AddToShareMenu(true);
         }
@@ -317,7 +330,7 @@ namespace Beam
             shareItem.Enabled = true;
             shareItem.Visible = ShareMenu.State() == ShareMenu.Status.Missing;
             if (!askPermission) return;
-            if (error == null) Balloon("Beam is in the Share menu", "In Photos or File Explorer, choose Share, then Beam.");
+            if (error == null) Balloon("Beam is in the Share menu", "In Photos or File Explorer, choose Share, then Beam. \"Send with Beam\" joins the right-click menu the next time Beam starts.");
             else Balloon("Couldn't add Beam to the Share menu", error);
         }
 
@@ -373,25 +386,36 @@ namespace Beam
                 {
                     try
                     {
-                        using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte);
-                        pipe.WaitForConnection();
-                        using var r = new StreamReader(pipe);
-                        var got = new List<string>();
-                        string line;
-                        string text = null;
-                        while ((line = r.ReadLine()) != null)
-                        {
-                            if (line.StartsWith("TEXT\t"))
-                            {
-                                try { text = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(5))); } catch { }
-                            }
-                            else if (File.Exists(line) || Directory.Exists(line)) got.Add(line);
-                        }
-                        if (got.Count > 0 || text != null) BeginInvoke(new Action(() => QueueShare(got, text)));
+                        var listener = new NamedPipeServerStream(PipeName, PipeDirection.In, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte);
+                        listener.WaitForConnection();
+                        // Read this caller on its own thread and go straight back to listening for the next.
+                        ThreadPool.QueueUserWorkItem(_ => ReadPipe(listener));
                     }
                     catch { Thread.Sleep(500); }
                 }
             }) { IsBackground = true }.Start();
+        }
+
+        void ReadPipe(NamedPipeServerStream pipe)
+        {
+            try
+            {
+                using var _ = pipe;
+                using var r = new StreamReader(pipe);
+                var got = new List<string>();
+                string line;
+                string text = null;
+                while ((line = r.ReadLine()) != null)
+                {
+                    if (line.StartsWith("TEXT\t"))
+                    {
+                        try { text = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(5))); } catch { }
+                    }
+                    else if (File.Exists(line) || Directory.Exists(line)) got.Add(line);
+                }
+                if (got.Count > 0 || text != null) BeginInvoke(new Action(() => QueueShare(got, text)));
+            }
+            catch { }
         }
 
         // Collect files for a moment (Explorer may launch us once per file), then hand them to the page.
@@ -562,6 +586,12 @@ namespace Beam
                     if (request && !front)
                         // Beam's own drop-down card, with buttons that are always visible.
                         RequestCard.ShowFor(Str("tag") ?? "", Str("title") ?? "Beam", Str("body") ?? "",
+                            new RequestCard.Info
+                            {
+                                From = Str("from"), Device = Str("device"), What = Str("what"), Kind = Str("kind"), Size = Str("size"),
+                                Count = d.TryGetProperty("count", out var reqCount) && reqCount.ValueKind == JsonValueKind.Number ? reqCount.GetInt32() : 0,
+                                Mine = d.TryGetProperty("mine", out var reqMine) && reqMine.ValueKind == JsonValueKind.True,
+                            },
                             (tag, what) => Js($"beamNative.action({Q(tag)}, {Q(what)})"), ShowMain);
                     else if (!request)
                         Notify(Str("tag") ?? "", Str("title") ?? "Beam", Str("body") ?? "", false);
@@ -1069,10 +1099,149 @@ namespace Beam
     /// installed Beam.exe. Its certificate has to be trusted on the PC first, which needs
     /// admin permission once.
     /// </summary>
+    /// <summary>
+    /// "Send with Beam" at the top of the Windows 11 right-click menu. Windows 11 only shows classic
+    /// registry verbs (Software\Classes\*\shell) under "Show more options"; the top-level menu asks a COM
+    /// object instead. The identity package declares one (windows.fileExplorerContextMenus) and Beam serves
+    /// it from its own process, so the selected files go straight into the "Send to…" card.
+    /// </summary>
+    static class ExplorerMenu
+    {
+        public static readonly Guid Clsid = new Guid("6f3b1c9e-4b0a-4d6e-9c55-2a8e7d41b0f3"); // keep in step with identity/AppxManifest.xml
+        static MainForm form;
+        static uint cookie;
+
+        public static void Start(MainForm f)
+        {
+            form = f;
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041)) return;
+            // Register on a free-threaded thread, so Explorer gets answers even while Beam's window is busy.
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    var clsid = Clsid;
+                    int hr = CoRegisterClassObject(ref clsid, new Factory(), 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, out cookie);
+                    if (hr != 0) return;
+                    Thread.Sleep(Timeout.Infinite); // keeps the apartment (and the registration) alive
+                }
+                catch { }
+            }) { IsBackground = true, Name = "Beam right-click menu" };
+            t.SetApartmentState(ApartmentState.MTA);
+            t.Start();
+        }
+
+        internal static void Send(List<string> paths)
+        {
+            var f = form;
+            if (f == null || paths.Count == 0) return;
+            try { f.BeginInvoke(new Action(() => f.QueueShare(paths))); } catch { }
+        }
+
+        [DllImport("ole32.dll")]
+        static extern int CoRegisterClassObject(ref Guid rclsid, [MarshalAs(UnmanagedType.IUnknown)] object pUnk, uint dwClsContext, uint flags, out uint lpdwRegister);
+
+        [ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IClassFactory
+        {
+            [PreserveSig] int CreateInstance(IntPtr pUnkOuter, ref Guid riid, out IntPtr ppvObject);
+            [PreserveSig] int LockServer([MarshalAs(UnmanagedType.Bool)] bool fLock);
+        }
+
+        [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IShellItem
+        {
+            [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetParent(out IShellItem ppsi);
+            [PreserveSig] int GetDisplayName(uint sigdnName, out IntPtr ppszName);
+            [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            [PreserveSig] int Compare(IShellItem psi, uint hint, out int piOrder);
+        }
+
+        [ComImport, Guid("b63ea76d-1f85-456f-a19c-48159efa858b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IShellItemArray
+        {
+            [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppvOut);
+            [PreserveSig] int GetPropertyStore(int flags, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetPropertyDescriptionList(IntPtr keyType, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetAttributes(int attribFlags, uint sfgaoMask, out uint psfgaoAttribs);
+            [PreserveSig] int GetCount(out uint pdwNumItems);
+            [PreserveSig] int GetItemAt(uint dwIndex, out IShellItem ppsi);
+            [PreserveSig] int EnumItems(out IntPtr ppenumShellItems);
+        }
+
+        [ComImport, Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IExplorerCommand
+        {
+            [PreserveSig] int GetTitle(IShellItemArray psiItemArray, out IntPtr ppszName);
+            [PreserveSig] int GetIcon(IShellItemArray psiItemArray, out IntPtr ppszIcon);
+            [PreserveSig] int GetToolTip(IShellItemArray psiItemArray, out IntPtr ppszInfotip);
+            [PreserveSig] int GetCanonicalName(out Guid pguidCommandName);
+            [PreserveSig] int GetState(IShellItemArray psiItemArray, [MarshalAs(UnmanagedType.Bool)] bool fOkToBeSlow, out uint pCmdState);
+            [PreserveSig] int Invoke(IShellItemArray psiItemArray, [MarshalAs(UnmanagedType.IUnknown)] object pbc);
+            [PreserveSig] int GetFlags(out uint pFlags);
+            [PreserveSig] int EnumSubCommands(out IntPtr ppEnum);
+        }
+
+        const int S_OK = 0, E_NOTIMPL = unchecked((int)0x80004001), CLASS_E_NOAGGREGATION = unchecked((int)0x80040110);
+
+        [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+        sealed class Factory : IClassFactory
+        {
+            public int CreateInstance(IntPtr pUnkOuter, ref Guid riid, out IntPtr ppvObject)
+            {
+                ppvObject = IntPtr.Zero;
+                if (pUnkOuter != IntPtr.Zero) return CLASS_E_NOAGGREGATION;
+                var unk = Marshal.GetIUnknownForObject(new Command());
+                try { return Marshal.QueryInterface(unk, ref riid, out ppvObject); }
+                finally { Marshal.Release(unk); }
+            }
+            public int LockServer(bool fLock) => S_OK;
+        }
+
+        [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+        sealed class Command : IExplorerCommand
+        {
+            static readonly Guid Name = new Guid("0d4f6a3e-2c7b-4e59-9f1a-6b2e8c5d7a10");
+            public int GetTitle(IShellItemArray items, out IntPtr name) { name = Marshal.StringToCoTaskMemUni("Send with Beam"); return S_OK; }
+            public int GetIcon(IShellItemArray items, out IntPtr icon) { icon = Marshal.StringToCoTaskMemUni($"{Environment.ProcessPath},0"); return S_OK; }
+            public int GetToolTip(IShellItemArray items, out IntPtr tip) { tip = IntPtr.Zero; return E_NOTIMPL; }
+            public int GetCanonicalName(out Guid guid) { guid = Name; return S_OK; }
+            public int GetState(IShellItemArray items, bool okToBeSlow, out uint state) { state = 0; /* ECS_ENABLED */ return S_OK; }
+            public int GetFlags(out uint flags) { flags = 0; /* ECF_DEFAULT */ return S_OK; }
+            public int EnumSubCommands(out IntPtr e) { e = IntPtr.Zero; return E_NOTIMPL; }
+
+            public int Invoke(IShellItemArray items, object bindCtx)
+            {
+                var paths = new List<string>();
+                try
+                {
+                    if (items != null && items.GetCount(out uint n) == S_OK)
+                    {
+                        for (uint i = 0; i < n; i++)
+                        {
+                            if (items.GetItemAt(i, out var item) != S_OK || item == null) continue;
+                            if (item.GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, out var p) == S_OK && p != IntPtr.Zero)
+                            {
+                                var path = Marshal.PtrToStringUni(p);
+                                Marshal.FreeCoTaskMem(p);
+                                if (!string.IsNullOrEmpty(path) && (File.Exists(path) || Directory.Exists(path))) paths.Add(path);
+                            }
+                            Marshal.ReleaseComObject(item);
+                        }
+                    }
+                }
+                catch { }
+                Send(paths);
+                return S_OK;
+            }
+        }
+    }
+
     static class ShareMenu
     {
         const string PackageName = "Beam.Share", Publisher = "CN=Beam Share";
-        const string PackageVersion = "1.0.2.0"; // keep in step with identity/AppxManifest.xml
+        const string PackageVersion = "1.0.3.0"; // keep in step with identity/AppxManifest.xml
         public enum Status { Missing, Outdated, Current }
 
         static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam", "identity");
@@ -1832,23 +2001,33 @@ namespace Beam
 
     sealed class RequestCard : Form
     {
+        /// <summary>What the page tells us about a request (all optional: older pages only send title/body).</summary>
+        public sealed class Info { public string From, Device, What, Kind, Size; public int Count; public bool Mine; }
+
         public readonly string Tag2;
         readonly string title, body;
+        readonly Info info;
         readonly Action<string, string> answer;
         readonly Action open;
         readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer { Interval = 15 };
         readonly Stopwatch clock = Stopwatch.StartNew();
-        double startAt = -1, endAt = -1;
-        int fromY, toY, baseX;
+        double startAt = -1, endAt = -1, moveAt = -1, bornAt;
+        int fromY, toY, baseX, fromX;
         public int Slot;
+        RectangleF accR, decR, openR;
+        string hover, pressed;
         static readonly List<RequestCard> Open = new List<RequestCard>();
         static bool Calm => !SystemInformation.UIEffectsEnabled;
         float K => DeviceDpi / 96f;
 
-        public static void ShowFor(string tag, string title, string body, Action<string, string> answer, Action open)
+        static readonly Color Raised = Color.FromArgb(23, 33, 54), Raised2 = Color.FromArgb(31, 44, 71), Line = Color.FromArgb(48, 62, 92),
+            Paper = Color.FromArgb(237, 242, 250), Dim = Color.FromArgb(147, 161, 184), Signal = Color.FromArgb(92, 200, 255),
+            Beam = Color.FromArgb(47, 107, 255), Good = Color.FromArgb(74, 222, 154), Bad = Color.FromArgb(255, 123, 123);
+
+        public static void ShowFor(string tag, string title, string body, Info info, Action<string, string> answer, Action open)
         {
             if (Open.Any(c => c.Tag2 == tag)) return;
-            var card = new RequestCard(tag, title, body, answer, open);
+            var card = new RequestCard(tag, title, body, info ?? new Info(), answer, open);
             Open.Add(card);
             card.Slot = Open.Count - 1;
             card.Appear();
@@ -1861,38 +2040,27 @@ namespace Beam
             c?.Disappear();
         }
 
-        RequestCard(string tag, string title, string body, Action<string, string> answer, Action open)
+        RequestCard(string tag, string title, string body, Info info, Action<string, string> answer, Action open)
         {
-            Tag2 = tag; this.title = title; this.body = body; this.answer = answer; this.open = open;
+            Tag2 = tag; this.title = title; this.body = body; this.info = info; this.answer = answer; this.open = open;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.FromArgb(23, 33, 54);
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            BackColor = Raised;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             float k = DeviceDpi / 96f;
-            Size = new Size((int)(352 * k), (int)(118 * k));
-            var acc = MakeButton("Accept", Color.FromArgb(47, 107, 255), Color.White);
-            var dec = MakeButton("Decline", Color.FromArgb(31, 44, 71), Color.FromArgb(237, 242, 250));
-            var opn = new LinkLabel { Text = "Open Beam", AutoSize = true, LinkColor = Color.FromArgb(92, 200, 255), ActiveLinkColor = Color.White, LinkBehavior = LinkBehavior.HoverUnderline, BackColor = Color.Transparent, Font = new Font("Segoe UI", 9f) };
-            int bw = (int)(96 * k), bh = (int)(32 * k), m = (int)(14 * k);
-            acc.SetBounds(Width - m - bw, Height - m - bh, bw, bh);
-            dec.SetBounds(Width - m - bw - (int)(8 * k) - bw, Height - m - bh, bw, bh);
-            opn.Location = new Point((int)(60 * k), Height - m - bh + (int)(7 * k));
-            acc.Click += (s, e) => { answer(Tag2, "accept"); Disappear(); };
-            dec.Click += (s, e) => { answer(Tag2, "decline"); Disappear(); };
-            opn.LinkClicked += (s, e) => { open(); Disappear(); };
-            Controls.Add(acc); Controls.Add(dec); Controls.Add(opn);
+            Size = new Size((int)(372 * k), (int)(142 * k));
+            Layout2();
             anim.Tick += (s, e) => Step();
         }
 
-        static Button MakeButton(string text, Color bg, Color fg)
+        void Layout2()
         {
-            var b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = bg, ForeColor = fg, Font = new Font("Segoe UI Semibold", 9.5f), Cursor = Cursors.Hand, TabStop = false };
-            b.FlatAppearance.BorderSize = 0;
-            b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.15f);
-            b.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(bg, 0.05f);
-            return b;
+            float k = K, m = 16 * k, bw = 100 * k, bh = 34 * k, y = Height - m - bh;
+            accR = new RectangleF(Width - m - bw, y, bw, bh);
+            decR = new RectangleF(accR.X - 8 * k - bw, y, bw, bh);
+            openR = new RectangleF(m - 4 * k, y, 92 * k, bh);
         }
 
         protected override bool ShowWithoutActivation => true;
@@ -1913,10 +2081,19 @@ namespace Beam
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            int round = 2, border = 0x00FFC85C; // rounded corners, light blue border (BGR)
-            try { DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int)); DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int)); } catch { }
+            int round = 2, border = 0x00A0703A, dark = 1; // rounded corners, soft blue border (BGR), dark frame
+            try
+            {
+                DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int));
+                DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
+                DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            }
+            catch { }
         }
 
+        // ---------- placement and motion ----------
+        // Cards slide in from the right edge (like Windows' own notifications), stack downwards from the
+        // top-right corner, close up the gap when one goes, and slide back out to the right.
         Point SlotPoint(int slot)
         {
             var area = Screen.PrimaryScreen.WorkingArea;
@@ -1927,12 +2104,13 @@ namespace Beam
         void Appear()
         {
             var p = SlotPoint(Slot);
-            baseX = p.X; toY = p.Y; fromY = p.Y - (int)(34 * K);
+            baseX = p.X; toY = fromY = p.Y; fromX = p.X + (int)(56 * K);
+            bornAt = clock.Elapsed.TotalMilliseconds;
             if (Calm) { Location = p; Show(); return; }
             Opacity = 0;
-            Location = new Point(baseX, fromY);
+            Location = new Point(fromX, p.Y);
             Show();
-            startAt = clock.Elapsed.TotalMilliseconds;
+            startAt = bornAt;
             anim.Start();
         }
 
@@ -1942,6 +2120,7 @@ namespace Beam
             for (int i = 0; i < Open.Count; i++) Open[i].MoveTo(i);
             if (Calm) { Close(); return; }
             endAt = clock.Elapsed.TotalMilliseconds;
+            fromX = Location.X;
             startAt = -1;
             anim.Start();
         }
@@ -1952,11 +2131,14 @@ namespace Beam
             var p = SlotPoint(slot);
             fromY = Location.Y; toY = p.Y; baseX = p.X;
             if (Calm) { Location = p; return; }
-            startAt = clock.Elapsed.TotalMilliseconds;
+            moveAt = clock.Elapsed.TotalMilliseconds;
             anim.Start();
         }
 
-        static double EaseOutBack(double t) { const double c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.Pow(t - 1, 3) + c1 * Math.Pow(t - 1, 2); }
+        static double EaseOutCubic(double t) => 1 - Math.Pow(1 - t, 3);
+        static double EaseInCubic(double t) => t * t * t;
+        // A single soft overshoot (much gentler than the classic "back" curve).
+        static double EaseOutSoft(double t) { const double c1 = 0.9, c3 = c1 + 1; return 1 + c3 * Math.Pow(t - 1, 3) + c1 * Math.Pow(t - 1, 2); }
 
         void Step()
         {
@@ -1964,47 +2146,247 @@ namespace Beam
             if (endAt >= 0)
             {
                 double t = Math.Min(1, (now - endAt) / 220);
-                Location = new Point(baseX + (int)(t * t * 40 * K), Location.Y);
-                Opacity = 1 - t;
+                Location = new Point(fromX + (int)Math.Round(EaseInCubic(t) * 60 * K), Location.Y);
+                Opacity = 1 - EaseOutCubic(t);
                 if (t >= 1) { anim.Stop(); Close(); }
                 return;
             }
+            int x = Location.X, y = Location.Y;
             if (startAt >= 0)
             {
-                double t = Math.Min(1, (now - startAt) / 450);
-                Location = new Point(baseX, fromY + (int)Math.Round((toY - fromY) * EaseOutBack(t)));
-                if (Opacity < 1) Opacity = Math.Min(1, t * 2);
-                if (t >= 1) { startAt = -1; anim.Stop(); }
+                double t = Math.Min(1, (now - startAt) / 420);
+                x = fromX + (int)Math.Round((baseX - fromX) * EaseOutSoft(t));
+                Opacity = Math.Min(1, EaseOutCubic(Math.Min(1, t * 1.8)));
+                if (t >= 1) { startAt = -1; x = baseX; }
             }
+            if (moveAt >= 0)
+            {
+                double t = Math.Min(1, (now - moveAt) / 300);
+                y = fromY + (int)Math.Round((toY - fromY) * EaseOutCubic(t));
+                if (t >= 1) { moveAt = -1; y = toY; }
+            }
+            if (x != Location.X || y != Location.Y) Location = new Point(x, y);
+            // Moving: ~60 fps. Just waiting: ~30 fps is plenty for the slow ripple.
+            anim.Interval = startAt >= 0 || moveAt >= 0 ? 15 : 33;
+            Invalidate(); // the ripple around the sender keeps moving while the card waits
+        }
+
+        // ---------- mouse ----------
+        string HitTest(Point p) => accR.Contains(p) ? "accept" : decR.Contains(p) ? "decline" : openR.Contains(p) ? "open" : null;
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            var h = HitTest(e.Location);
+            if (h != hover) { hover = h; Cursor = h != null ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = pressed = null; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); pressed = HitTest(e.Location); Invalidate(); }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            var h = HitTest(e.Location);
+            bool same = h != null && h == pressed;
+            pressed = null;
+            Invalidate();
+            if (!same) return;
+            if (h == "open") { open(); Disappear(); }
+            else { answer(Tag2, h); Disappear(); }
+        }
+
+        // ---------- drawing ----------
+        static string iconFont;
+        static string IconFont()
+        {
+            if (iconFont != null) return iconFont;
+            using var fonts = new System.Drawing.Text.InstalledFontCollection();
+            iconFont = fonts.Families.Any(f => f.Name == "Segoe Fluent Icons") ? "Segoe Fluent Icons"
+                : fonts.Families.Any(f => f.Name == "Segoe MDL2 Assets") ? "Segoe MDL2 Assets" : "";
+            return iconFont;
+        }
+
+        static string DeviceGlyph(string kind) => kind switch
+        {
+            "android" or "iphone" => "",   // phone
+            "ipad" => "",                  // tablet
+            "mac" or "chromebook" => "",   // laptop
+            "windows" => "",               // monitor
+            _ => "",                       // globe (a browser)
+        };
+
+        static (string glyph, Color color, string label) KindLook(string kind) => kind switch
+        {
+            "photo" => ("", Color.FromArgb(92, 200, 255), "Photo"),
+            "video" => ("", Color.FromArgb(182, 156, 255), "Video"),
+            "audio" => ("", Color.FromArgb(255, 159, 107), "Audio"),
+            "doc" => ("", Color.FromArgb(143, 176, 255), "Document"),
+            "archive" => ("", Color.FromArgb(255, 209, 102), "Archive"),
+            "folder" => ("", Color.FromArgb(74, 222, 154), "Folder"),
+            "text" => ("", Color.FromArgb(182, 194, 214), "Text"),
+            "link" => ("", Color.FromArgb(92, 200, 255), "Link"),
+            "many" => ("", Color.FromArgb(143, 176, 255), "Files"),
+            _ => ("", Color.FromArgb(182, 194, 214), "File"),
+        };
+
+        static GraphicsPath Rounded(RectangleF r, float rad)
+        {
+            var p = new GraphicsPath();
+            float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        void Glyph(Graphics g, string glyph, float size, Color color, RectangleF box)
+        {
+            var name = IconFont();
+            if (name == "") return;
+            using var f = new Font(name, size, GraphicsUnit.Pixel);
+            using var b = new SolidBrush(color);
+            using var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString(glyph, f, b, box, fmt);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            try
+            try { PaintCard(e.Graphics); }
+            catch { try { PaintPlain(e.Graphics); } catch { } }
+        }
+
+        void PaintPlain(Graphics g)
+        {
+            float k = K;
+            g.Clear(Raised);
+            using var f = new Font("Segoe UI", 12f * k, GraphicsUnit.Pixel);
+            using var paper = new SolidBrush(Paper);
+            g.DrawString(title, f, paper, new RectangleF(14 * k, 14 * k, Width - 28 * k, 40 * k));
+            g.DrawString(body, f, Brushes.Gray, 14 * k, 56 * k);
+            using var accent = new SolidBrush(Beam);
+            g.FillRectangle(accent, accR); g.DrawString("Accept", f, Brushes.White, accR.X + 22 * k, accR.Y + 8 * k);
+            using var dark = new SolidBrush(Raised2);
+            g.FillRectangle(dark, decR); g.DrawString("Decline", f, paper, decR.X + 20 * k, decR.Y + 8 * k);
+        }
+
+        void PaintCard(Graphics g)
+        {
+            float k = K;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            // A faint wash of the signal colour from the top-left, so the card glows rather than sits flat.
+            using (var bg = new LinearGradientBrush(ClientRectangle, Color.FromArgb(28, 42, 70), Raised, LinearGradientMode.ForwardDiagonal)) g.FillRectangle(bg, ClientRectangle);
+
+            float m = 16 * k;
+            // Sender: a gradient disc with the device's icon and a slow ripple (the same as the web card).
+            float d = 44 * k, cx = m + d / 2, cy = m + d / 2;
+            if (!Calm)
             {
-                var g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                float k = K;
-                var accent = Color.FromArgb(92, 200, 255);
-                var badge = new RectangleF(14 * k, 14 * k, 34 * k, 34 * k);
-                using (var b = new SolidBrush(Color.FromArgb(38, accent))) g.FillEllipse(b, badge);
-                using (var pen = new Pen(accent, 2.2f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                double now = clock.Elapsed.TotalMilliseconds - bornAt;
+                for (int i = 0; i < 2; i++)
                 {
-                    float cx = badge.X + badge.Width / 2, cy = badge.Y + badge.Height / 2, a = 6.5f * k;
-                    g.DrawLine(pen, cx, cy - a, cx, cy + a);
-                    g.DrawLines(pen, new[] { new PointF(cx - a * 0.7f, cy + a * 0.3f), new PointF(cx, cy + a), new PointF(cx + a * 0.7f, cy + a * 0.3f) });
+                    double ph = ((now + i * 1200) % 2400) / 2400;
+                    float rr = d / 2 + (float)(EaseOutCubic(ph) * 14 * k);
+                    using var wave = new Pen(Color.FromArgb((int)(120 * (1 - ph)), Signal), 1.4f * k);
+                    g.DrawEllipse(wave, cx - rr, cy - rr, rr * 2, rr * 2);
                 }
-                float left = 60 * k, width = ClientSize.Width - left - 14 * k;
-                using var titleFont = new Font("Segoe UI Semibold", 13.5f * k, GraphicsUnit.Pixel);
-                using var bodyFont = new Font("Segoe UI", 12f * k, GraphicsUnit.Pixel);
-                using var paper = new SolidBrush(Color.FromArgb(237, 242, 250));
-                using var dim = new SolidBrush(Color.FromArgb(147, 161, 184));
-                var fmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter };
-                g.DrawString(title, titleFont, paper, new RectangleF(left, 12 * k, width, 38 * k), fmt);
-                g.DrawString(body, bodyFont, dim, new RectangleF(left, 50 * k, width, 18 * k), fmt);
             }
-            catch { }
+            var disc = new RectangleF(cx - d / 2, cy - d / 2, d, d);
+            using (var db = new LinearGradientBrush(disc, Beam, Signal, 45f)) g.FillEllipse(db, disc);
+            using (var ring = new Pen(Color.FromArgb(70, 255, 255, 255), 1f * k)) g.DrawEllipse(ring, disc.X + .5f * k, disc.Y + .5f * k, disc.Width - k, disc.Height - k);
+            Glyph(g, DeviceGlyph(info.Device ?? ""), 20 * k, Color.White, disc);
+
+            // Who, and what they want to send.
+            float left = m + d + 14 * k, right = Width - m;
+            using var nameFont = new Font("Segoe UI Semibold", 14f * k, GraphicsUnit.Pixel);
+            using var subFont = new Font("Segoe UI", 12.5f * k, GraphicsUnit.Pixel);
+            using var smallFont = new Font("Segoe UI", 12f * k, GraphicsUnit.Pixel);
+            using var paper = new SolidBrush(Paper);
+            using var dim = new SolidBrush(Dim);
+            using var oneLine = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
+            bool rich = !string.IsNullOrEmpty(info.From);
+            if (rich)
+            {
+                g.DrawString(info.From, nameFont, paper, new RectangleF(left, m - 2 * k, right - left, 20 * k), oneLine);
+                var sub = info.Mine ? "One of your devices · wants to send you" : "wants to send you";
+                using var subBrush = new SolidBrush(info.Mine ? Color.FromArgb(150, Good) : Dim);
+                g.DrawString(sub, subFont, subBrush, new RectangleF(left, m + 18 * k, right - left, 18 * k), oneLine);
+
+                // The thing itself: a tinted chip with a glyph by kind, the name and the size.
+                var (kg, kc, _) = KindLook(info.Kind ?? "");
+                var chip = new RectangleF(left - 2 * k, m + 42 * k, right - left + 2 * k, 30 * k);
+                using (var cp = Rounded(chip, 8 * k))
+                {
+                    using var cb = new SolidBrush(Color.FromArgb(14, 255, 255, 255));
+                    g.FillPath(cb, cp);
+                    using var cl = new Pen(Line, 1f);
+                    g.DrawPath(cl, cp);
+                }
+                var gbox = new RectangleF(chip.X + 6 * k, chip.Y + 4 * k, 22 * k, 22 * k);
+                using (var gp = Rounded(gbox, 6 * k)) using (var gb = new SolidBrush(Color.FromArgb(40, kc))) g.FillPath(gb, gp);
+                Glyph(g, kg, 13 * k, kc, gbox);
+                string sizeText = string.IsNullOrEmpty(info.Size) ? "" : info.Size;
+                float sw = sizeText == "" ? 0 : g.MeasureString(sizeText, smallFont).Width + 4 * k;
+                var what = (info.What ?? "").Trim('"');
+                if (what.StartsWith("the folder \"")) what = what.Substring(12).TrimEnd('"');
+                g.DrawString(what, subFont, paper, new RectangleF(gbox.Right + 8 * k, chip.Y + 6 * k, chip.Right - gbox.Right - 16 * k - sw, 18 * k), oneLine);
+                if (sw > 0)
+                    using (var far = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Far })
+                        g.DrawString(sizeText, smallFont, dim, new RectangleF(chip.Right - 8 * k - sw, chip.Y + 7 * k, sw, 18 * k), far);
+            }
+            else
+            {
+                // An older page sent only a sentence: show it as before, just tidier.
+                using var wrap = new StringFormat { Trimming = StringTrimming.EllipsisCharacter };
+                g.DrawString(title, nameFont, paper, new RectangleF(left, m - 2 * k, right - left, 40 * k), wrap);
+                g.DrawString(body, subFont, dim, new RectangleF(left, m + 40 * k, right - left, 18 * k), oneLine);
+            }
+
+            // Buttons: Decline (quiet, turns red on hover), Accept (Beam blue, glows on hover).
+            using var btnFont = new Font("Segoe UI Semibold", 13f * k, GraphicsUnit.Pixel);
+            using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            DrawButton(g, decR, "Decline", "", false, btnFont, center);
+            DrawButton(g, accR, "Accept", "", true, btnFont, center);
+            // "Open Beam" link
+            using (var lf = new Font("Segoe UI", 12.5f * k, hover == "open" ? FontStyle.Underline : FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var lb = new SolidBrush(hover == "open" ? Paper : Signal))
+            using (var lfmt = new StringFormat { LineAlignment = StringAlignment.Center })
+                g.DrawString("Open Beam", lf, lb, openR, lfmt);
+        }
+
+        void DrawButton(Graphics g, RectangleF r, string text, string glyph, bool primary, Font font, StringFormat center)
+        {
+            float k = K;
+            bool hot = hover == (primary ? "accept" : "decline"), down = pressed == (primary ? "accept" : "decline");
+            var rr = down ? RectangleF.Inflate(r, -1.2f * k, -1.2f * k) : r;
+            using var path = Rounded(rr, 9 * k);
+            if (primary)
+            {
+                if (hot && !down)
+                    using (var glow = new Pen(Color.FromArgb(60, Beam), 6 * k)) g.DrawPath(glow, path);
+                using var b = new LinearGradientBrush(rr, hot ? Color.FromArgb(74, 128, 255) : Beam, hot ? Color.FromArgb(88, 160, 255) : Color.FromArgb(63, 139, 255), LinearGradientMode.ForwardDiagonal);
+                g.FillPath(b, path);
+                using var hi = new Pen(Color.FromArgb(45, 255, 255, 255), 1f);
+                g.DrawLine(hi, rr.X + 9 * k, rr.Y + 1, rr.Right - 9 * k, rr.Y + 1);
+            }
+            else
+            {
+                using var b = new SolidBrush(hot ? Color.FromArgb(22, Bad) : Color.FromArgb(10, 255, 255, 255));
+                g.FillPath(b, path);
+                using var pen = new Pen(hot ? Color.FromArgb(110, Bad) : Line, 1f);
+                g.DrawPath(pen, path);
+            }
+            Color fg = primary ? Color.White : hot ? Bad : Paper;
+            using var fb = new SolidBrush(fg);
+            float tw = g.MeasureString(text, font).Width;
+            bool hasIcon = IconFont() != "";
+            float iw = hasIcon ? 12 * k + 6 * k : 0, total = iw + tw, x0 = rr.X + (rr.Width - total) / 2;
+            if (hasIcon) Glyph(g, glyph, 11 * k, fg, new RectangleF(x0, rr.Y, 12 * k, rr.Height));
+            g.DrawString(text, font, fb, new RectangleF(x0 + iw - 2 * k, rr.Y, tw + 4 * k, rr.Height), new StringFormat { LineAlignment = StringAlignment.Center });
         }
     }
 
@@ -2196,6 +2578,7 @@ namespace Beam
         {
             float k = K;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality; // fills and outlines on the same half-pixel grid, so the halo stays centred on the badge
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             g.Clear(BackColor);
             Color accent = state == "done" ? Color.FromArgb(74, 222, 154)
