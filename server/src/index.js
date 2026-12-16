@@ -145,6 +145,46 @@ export class Hub extends DurableObject {
 
   async hasUsers() { return !!(await this.ctx.storage.get("meta:hasUsers")); }
 
+  /**
+   * The owner: the person who set this Beam up. Only the owner can add people, reset someone's PIN,
+   * remove people or make someone an admin. Other admins can see the list and sign out devices, but
+   * never touch the owner's account. Set the BEAM_OWNER secret to a username to choose the owner
+   * explicitly; otherwise it's the account created with the setup code (for older setups, the
+   * first admin account).
+   */
+  async owner() {
+    if (this.ownerName !== undefined) return this.ownerName;
+    let o = await this.ctx.storage.get("meta:owner");
+    const forced = normUser(this.env.BEAM_OWNER);
+    if (forced && validUser(forced) && (await this.ctx.storage.get("user:" + forced))) o = forced;
+    if (!o) {
+      let best = null;
+      for (const [k, u] of await this.ctx.storage.list({ prefix: "user:" }))
+        if (u.admin && u.s && (!best || (u.created || 0) < best.c)) best = { n: k.slice(5), c: u.created || 0 };
+      o = best ? best.n : null;
+    }
+    if (o && o !== (await this.ctx.storage.get("meta:owner"))) await this.ctx.storage.put("meta:owner", o);
+    this.ownerName = o || null;
+    return this.ownerName;
+  }
+
+  /** At most `max` of something per `key` in `ms` (kept in memory: a restart simply resets it). */
+  allow(key, max, ms) {
+    const now = Date.now();
+    this.rates = this.rates || new Map();
+    let r = this.rates.get(key);
+    if (!r || now - r.since > ms) r = { n: 0, since: now };
+    r.n++;
+    this.rates.set(key, r);
+    if (this.rates.size > 5000) for (const [k, v] of this.rates) if (now - v.since > 3600000) this.rates.delete(k);
+    return r.n <= max;
+  }
+
+  /** Make sure the hourly clean-up runs while anything that expires is stored. */
+  async sweepSoon() {
+    if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + 3600 * 1000);
+  }
+
   /** Finish connecting a device that belongs to an account. */
   // ---- iPhone Shortcut inbox ----
   // A Shortcut can't make Beam's direct device-to-device connection, so it uploads here: the file waits in
@@ -190,6 +230,8 @@ export class Hub extends DurableObject {
       const type = (req.headers.get("Content-Type") || "application/octet-stream").split(";")[0].trim().slice(0, 100);
       const size = Number(req.headers.get("Content-Length") || 0);
       const name = clean(url.searchParams.get("name"), 200) || "File";
+      // Only sizes that are declared up front, so nothing unbounded is ever read into memory.
+      if (!size) return Response.json({ error: "Empty file" }, { status: 400 });
       // Text and links (small plain text) go straight to the device.
       if (type === "text/plain" && size <= 64 * 1024 && !/\.(txt|md|csv|log)$/i.test(name)) {
         const text = (await req.text()).slice(0, 64 * 1024);
@@ -197,7 +239,6 @@ export class Hub extends DurableObject {
         return Response.json({ ok: true, sent: "text" });
       }
       if (!this.env.INBOX) return Response.json({ error: "Sending files from iPhone isn't switched on yet (R2 storage is missing)." }, { status: 503 });
-      if (!size) return Response.json({ error: "Empty file" }, { status: 400 });
       if (size > 100 * 1048576) return Response.json({ error: "That file is over 100 MB. Use the Beam web page in Safari for big files." }, { status: 413 });
       // Waiting files per account: at most 50 and 2 GB, so a lost Shortcut key can't fill the storage.
       const waiting = [...(await this.ctx.storage.list({ prefix: "inbox:" })).values()].filter((r) => r.user === user && r.exp > Date.now());
@@ -226,11 +267,17 @@ export class Hub extends DurableObject {
   }
 
   // Hourly while anything is waiting: delete what nobody picked up within a day.
+  // Also clears out expired pairing codes, guest links and records of finished transfers, so storage
+  // doesn't slowly fill up with leftovers.
   async alarm() {
-    const list = await this.ctx.storage.list({ prefix: "inbox:" });
+    const now = Date.now();
     let left = 0;
-    for (const [k, r] of list) { if (r.exp < Date.now()) await this.dropInbox(k.slice(6)); else left++; }
-    if (left) await this.ctx.storage.setAlarm(Date.now() + 3600 * 1000);
+    for (const [k, r] of await this.ctx.storage.list({ prefix: "inbox:" })) { if (r.exp < now) await this.dropInbox(k.slice(6)); else left++; }
+    for (const [k, r] of await this.ctx.storage.list({ prefix: "code:" })) { if (!r || r.exp < now) await this.ctx.storage.delete(k); else left++; }
+    for (const [k, until] of await this.ctx.storage.list({ prefix: "talk:" })) { if (!(until > now)) await this.ctx.storage.delete(k); else left++; }
+    for (const [k, g] of await this.ctx.storage.list({ prefix: "guest:" })) { if (!g || g.exp < now) await this.ctx.storage.delete(k); else left++; }
+    for (const [k, token] of await this.ctx.storage.list({ prefix: "guestlink:" })) { if (!(await this.ctx.storage.get("guest:" + token))) await this.ctx.storage.delete(k); }
+    if (left) await this.ctx.storage.setAlarm(now + 3600 * 1000);
   }
 
   // ---- device records, cached in memory (every device signed in to an account) ----
@@ -248,7 +295,8 @@ export class Hub extends DurableObject {
     await this.loadDevs();
     a.admin = !!rec.admin;
     ws.serializeAttachment(a);
-    send(ws, { t: "welcome", id: a.id, ice: await this.turn(), user: { username: a.user, name: rec.name, admin: a.admin } });
+    const owner = a.user === (await this.owner());
+    send(ws, { t: "welcome", id: a.id, ice: await this.turn(), user: { username: a.user, name: rec.name, admin: a.admin, owner } });
     this.broadcast(a, null);
     await this.deliverInbox(ws, a.id);
   }
@@ -266,6 +314,7 @@ export class Hub extends DurableObject {
   }
 
   async adminList() {
+    const owner = await this.owner();
     const users = await this.ctx.storage.list({ prefix: "user:" });
     const devs = await this.ctx.storage.list({ prefix: "dev:" });
     const online = new Set(this.sockets().map((s) => s.a.id));
@@ -275,14 +324,14 @@ export class Hub extends DurableObject {
       const devices = [];
       for (const [dk, d] of devs) if (d.user === username) devices.push({ id: dk.slice(4), name: d.name, kind: d.kind, online: online.has(dk.slice(4)) });
       out.push({
-        username, name: u.name, admin: !!u.admin,
+        username, name: u.name, admin: !!u.admin, owner: username === owner,
         status: u.s ? "active" : "invited",
         invite: u.invite && u.invite.exp > Date.now() ? u.invite.code : null,
         locked: Object.values(u.locks || {}).some((l) => l.until > Date.now()),
         devices,
       });
     }
-    out.sort((x, y) => (y.admin - x.admin) || x.name.localeCompare(y.name));
+    out.sort((x, y) => (y.owner - x.owner) || (y.admin - x.admin) || x.name.localeCompare(y.name));
     return { t: "admin-list", users: out };
   }
 
@@ -465,19 +514,29 @@ export class Hub extends DurableObject {
       if (!name) return send(ws, { t: "login-error", reason: "Enter your name." });
       if (!validPin(m.pin)) return send(ws, { t: "login-error", reason: "PINs are 6–12 digits." });
       const rec = { name, admin: true, ...(await hashPin(String(m.pin))), created: Date.now() };
+      // Hashing takes a moment and lets other messages in: make sure nobody finished setting up meanwhile.
+      if (await this.hasUsers()) return send(ws, { t: "login-error", reason: "Beam is already set up. Sign in instead." });
       await this.ctx.storage.put("user:" + username, rec);
       await this.ctx.storage.put("meta:hasUsers", true);
+      await this.ctx.storage.put("meta:owner", username);
+      this.ownerName = username;
       await this.putDev(a.id, { user: username, name: a.name, kind: a.kind, added: Date.now(), seen: Date.now() });
       a.user = username;
       return this.signedIn(ws, a, rec);
     }
 
     if (m.t === "login" && !a.user) {
+      // Each try costs real work (PIN hashing), so cap tries per connection and per network.
+      a.logins = (a.logins || 0) + 1;
+      ws.serializeAttachment(a);
+      if (a.logins > 10 || !this.allow("login:" + a.net, 40, 10 * 60 * 1000))
+        return send(ws, { t: "login-error", reason: "Too many tries from this network. Wait a few minutes and try again." });
       const username = normUser(m.user);
       const key = "user:" + username;
       const rec = validUser(username) ? await this.ctx.storage.get(key) : null;
       const wrong = () => send(ws, { t: "login-error", reason: m.invite ? "That username or invite code isn't right." : "Wrong username or PIN." });
-      if (!rec) return wrong();
+      // Unknown username: do the same work as a real check, so timing doesn't reveal which usernames exist.
+      if (!rec) { await hashPin(String(m.pin || "000000"), "00000000000000000000000000000000"); return wrong(); }
       // Wrong-PIN lockouts are per network, so someone guessing elsewhere can't lock you out at home.
       // A global cap still stops guessing spread across many networks.
       const now = Date.now();
@@ -556,6 +615,7 @@ export class Hub extends DurableObject {
       const exp = Date.now() + GUEST_TTL;
       await this.ctx.storage.put("guest:" + token, { to: a.id, toName: a.name, user: a.user, exp });
       await this.ctx.storage.put("guestlink:" + a.id, token);
+      await this.sweepSoon();
       return send(ws, { t: "guest-link", token, exp });
     }
 
@@ -606,9 +666,20 @@ export class Hub extends DurableObject {
 
     // ---------- admin: managing people ----------
     if (m.t && m.t.startsWith("admin-")) {
-      if (!a.admin) return;
+      // Re-read from storage: admin rights can change while a device stays connected.
+      const me = await this.ctx.storage.get("user:" + a.user);
+      if (!me || !me.admin) return;
+      const owner = await this.owner();
+      const isOwner = a.user === owner;
       const username = normUser(m.user);
       const key = "user:" + username;
+      // Adding people, resetting PINs, removing people and handing out admin are the owner's alone.
+      // (A reset hands out an invite code that sets a new PIN, so an admin who could reset the
+      // owner could take over the owner's account.)
+      if (!isOwner && (m.t === "admin-add" || m.t === "admin-reset" || m.t === "admin-remove" || m.t === "admin-set-admin"))
+        return send(ws, { t: "account-error", reason: "Only the owner of this Beam can add people or change accounts." });
+      if (username && username === owner && (m.t === "admin-remove" || m.t === "admin-set-admin"))
+        return send(ws, { t: "account-error", reason: "The owner's account can't be removed or changed." });
       if (m.t === "admin-add") {
         const name = clean(m.name, 40);
         if (!validUser(username)) return send(ws, { t: "account-error", reason: "Usernames are 2–32 letters, numbers, dots, dashes or underscores." });
@@ -636,6 +707,7 @@ export class Hub extends DurableObject {
         const id = String(m.id || "");
         const d = await this.ctx.storage.get("dev:" + id);
         if (!d) return;
+        if (d.user === owner && !isOwner) return send(ws, { t: "account-error", reason: "Only the owner can sign out the owner's devices." });
         await this.delDev(id);
         this.kick((x) => x.id === id, "This device was signed out by the admin.");
         this.refreshAccount(d.user);
@@ -690,7 +762,7 @@ export class Hub extends DurableObject {
         send(ws, { t: "error", code: "offline", to, ref: m.data && m.data.tid });
         return;
       }
-      if (k === "offer" || k === "resume" || k === "answer") await this.ctx.storage.put(talkKey, Date.now() + TALK_TTL);
+      if (k === "offer" || k === "resume" || k === "answer") { await this.ctx.storage.put(talkKey, Date.now() + TALK_TTL); await this.sweepSoon(); }
       send(target.ws, { t: "signal", from: a.id, data: m.data });
       return;
     }
@@ -698,6 +770,7 @@ export class Hub extends DurableObject {
     if (m.t === "pair-code") {
       const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
       await this.ctx.storage.put("code:" + code, { id: a.id, exp: Date.now() + PAIR_TTL });
+      await this.sweepSoon();
       send(ws, { t: "pair-code", code, exp: PAIR_TTL });
       return;
     }
@@ -705,7 +778,7 @@ export class Hub extends DurableObject {
     if (m.t === "pair-join") {
       a.tries = (a.tries || 0) + 1;
       ws.serializeAttachment(a);
-      if (a.tries > 8) return send(ws, { t: "pair-error", reason: "Too many tries. Reconnect and try again." });
+      if (a.tries > 8 || !this.allow("pair:" + a.user, 20, 15 * 60 * 1000)) return send(ws, { t: "pair-error", reason: "Too many tries. Wait a few minutes and try again." });
       const code = String(m.code || "").replace(/\D/g, "");
       const rec = await this.ctx.storage.get("code:" + code);
       if (!rec || rec.exp < Date.now()) return send(ws, { t: "pair-error", reason: "That code didn't work." });

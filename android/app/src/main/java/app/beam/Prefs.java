@@ -23,7 +23,7 @@ final class Prefs {
 
   private final SharedPreferences sp;
   String name;
-  boolean nearby, autoAccept, enabled, offline;
+  boolean nearby, autoAccept, enabled, offline, relayAsk;
   boolean galleryMedia;
   boolean openLinks;
   final java.util.List<String> favs = new java.util.ArrayList<>(); // devices pinned to the top     // a link from one of my own devices opens by itself  // photos and videos go to the gallery (otherwise with the other files)
@@ -60,6 +60,7 @@ final class Prefs {
     offline = sp.getBoolean("offline", true);
     galleryMedia = sp.getBoolean("galleryMedia", true);
     openLinks = sp.getBoolean("openLinks", true);
+    relayAsk = sp.getBoolean("relayAsk", true);
     try {
       org.json.JSONArray fa = new org.json.JSONArray(sp.getString("favs", "[]"));
       for (int i = 0; i < fa.length(); i++) favs.add(fa.getString(i));
@@ -99,7 +100,7 @@ final class Prefs {
     for (String[] r : recent) rec.put(new org.json.JSONArray().put(r[0]).put(r[1]).put(r[2]));
     sp.edit().putString("recent", rec.toString()).putString("name", name).putBoolean("nearby", nearby).putBoolean("autoAccept", autoAccept)
         .putBoolean("enabled", enabled).putBoolean("offline", offline).putString("paired", o.toString())
-        .putBoolean("galleryMedia", galleryMedia).putBoolean("openLinks", openLinks).putString("favs", new org.json.JSONArray(favs).toString()).putString("saveTree", saveTree).putString("saveTreeName", saveTreeName).apply();
+        .putBoolean("galleryMedia", galleryMedia).putBoolean("openLinks", openLinks).putBoolean("relayAsk", relayAsk).putString("favs", new org.json.JSONArray(favs).toString()).putString("saveTree", saveTree).putString("saveTreeName", saveTreeName).apply();
   }
 
   List<String> watch() { return new ArrayList<>(paired.keySet()); }

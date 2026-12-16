@@ -263,6 +263,11 @@ public class MainActivity extends Activity implements Beam.Listener {
     else if ("pairing".equals(type)) showPairing();
     else if ("toast".equals(type)) Toast.makeText(this, (String) arg, Toast.LENGTH_SHORT).show();
     else if ("login".equals(type)) showSignIn(null);
+    else if ("relay-ask".equals(type)) {
+      Object[] a = (Object[]) arg;
+      @SuppressWarnings("unchecked") java.util.function.Consumer<Boolean> answer = (java.util.function.Consumer<Boolean>) a[1];
+      showRelayAsk((Transfer) a[0], answer);
+    }
   }
 
   private void render() {
@@ -468,7 +473,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     String sub;
     if (Transfer.FAILED.equals(t.state)) sub = t.reason;
     else if (Transfer.DONE.equals(t.state)) sub = (t.incoming ? "Received " : "Sent ") + t.describe() + (t.incoming && t.savedWhere() != null ? " · " + t.savedWhere() : "");
-    else sub = stateText(t.state) + (t.direct() ? " · direct" : "") + " · " + t.describe() + (t.total > 0 ? " · " + fmtSize(t.total) : "");
+    else sub = stateText(t.state) + (t.direct() ? " · direct" : t.relay ? " · via relay" : "") + " · " + t.describe() + (t.total > 0 ? " · " + fmtSize(t.total) : "");
     int subColor = Transfer.FAILED.equals(t.state) ? Ui.BAD : Transfer.DONE.equals(t.state) ? Ui.GOOD : Ui.DIM;
     words.addView(Ui.oneLine(Ui.text(this, sub, 12.5f, subColor, false)));
     top.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
@@ -741,6 +746,31 @@ public class MainActivity extends Activity implements Beam.Listener {
     });
   }
 
+  // ---------- the relay ----------
+  private void showRelayAsk(Transfer t, java.util.function.Consumer<Boolean> answer) {
+    final boolean[] done = { false };
+    java.util.function.Consumer<Boolean> once = yes -> { if (!done[0]) { done[0] = true; answer.accept(yes); } };
+    LinearLayout l = Ui.col(this);
+    int p = Ui.dp(this, 22);
+    l.setPadding(p, Ui.dp(this, 8), p, 0);
+    String size = t.total > 0 ? "these " + fmtSize(t.total) + " would" : "this would";
+    l.addView(Ui.text(this, t.peerName + " can't be reached directly from this network, so " + size + " go through Beam's relay server instead.", 15, Ui.TEXT, false));
+    l.addView(Ui.text(this, "• It stays end-to-end encrypted: the relay only passes along scrambled data.\n• It's usually slower than a direct connection.\n• Everything sent counts toward the relay's data allowance.", 13.5f, Ui.DIM, false), Ui.margins(this, -1, -2, 0, 12, 0, 0));
+    android.widget.CheckBox never = new android.widget.CheckBox(this);
+    never.setText("Don't ask again");
+    never.setTextColor(Ui.TEXT);
+    l.addView(never, Ui.margins(this, -2, -2, -4, 10, 0, 0));
+    AlertDialog d = Ui.dialog(this).setCustomTitle(Ui.title(this, "Send through the relay?")).setView(l)
+        .setPositiveButton("Send through relay", (x, w) -> {
+          if (never.isChecked()) { beam.prefs.relayAsk = false; beam.prefs.save(); }
+          once.accept(true);
+        })
+        .setNegativeButton("Don't send", (x, w) -> once.accept(false))
+        .setOnCancelListener(x -> once.accept(false))
+        .create();
+    d.show();
+  }
+
   // ---------- incoming ----------
   private void showIncoming(Transfer t) {
     if (incomingDialog != null && incomingDialog.isShowing()) return;
@@ -897,6 +927,11 @@ public class MainActivity extends Activity implements Beam.Listener {
     Switch ol = switchRow(mine, "Open links automatically", "A link from one of your devices opens in your browser", beam.prefs.openLinks);
     ol.setOnCheckedChangeListener((v, on) -> { beam.prefs.openLinks = on; beam.prefs.save(); });
     l.addView(mine);
+    l.addView(label("Relay"));
+    LinearLayout relayGroup = group();
+    Switch ra = switchRow(relayGroup, "Ask before using the relay", "When a device can't be reached directly, check with you before sending through Beam's relay server", beam.prefs.relayAsk);
+    ra.setOnCheckedChangeListener((v, on) -> { beam.prefs.relayAsk = on; beam.prefs.save(); });
+    l.addView(relayGroup);
     self[0] = showPage("Receiving", l, this::showSettings);
   }
 

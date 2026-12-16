@@ -740,6 +740,19 @@ final class Beam {
 
   boolean isOfflineOnly(String id) { return onlinePeer(id) == null && nearby.peerById(id) != null; }
 
+  // ---------- the relay ----------
+  /**
+   * A transfer is about to send through the relay: ask on screen if Beam is open. With no screen to
+   * ask on (sent from the share sheet in the background), go ahead and say so.
+   */
+  void askRelay(Transfer t, java.util.function.Consumer<Boolean> answer) {
+    boolean screen = false;
+    for (Listener l : listeners) if (l instanceof MainActivity) screen = true;
+    if (screen) { event("relay-ask", new Object[] { t, answer }); return; }
+    android.widget.Toast.makeText(app, "Sending to " + t.peerName + " through the relay", android.widget.Toast.LENGTH_LONG).show();
+    answer.accept(true);
+  }
+
   // ---------- listeners ----------
   void changed() {
     for (Listener l : listeners) l.onChange();

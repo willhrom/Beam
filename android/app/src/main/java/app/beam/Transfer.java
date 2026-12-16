@@ -87,6 +87,12 @@ final class Transfer {
 
   volatile Route route;
   private Route pumpRoute;
+  // The relay (TURN): when the devices can't reach each other directly, WebRTC falls back to it. It's
+  // still end-to-end encrypted, but slower and it uses the relay's data allowance, so ask first.
+  volatile boolean relay;        // this connection goes through the relay
+  private boolean relayOk;       // the person said yes (once per transfer)
+  private boolean relayChecking; // a check or question is under way
+  private Route relayChecked;    // the route that was checked and allowed
   private volatile Route rxStartedOn; // the sender has begun sending on this route
   private final Object lock = new Object();
   private long lastUi, pausedAt;
@@ -271,6 +277,25 @@ final class Transfer {
   /** The receiver told us where to start. Runs the send loop for this route. */
   void startPump(final Route r, final int i0, final long off0) {
     if (pumpRoute == r || route != r || !active()) return;
+    // Internet route: before any data moves, see whether it's going through the relay.
+    if (r instanceof Conn && relayChecked != r) {
+      if (relayChecking) return; // the receiver repeats "from"; one check is enough
+      relayChecking = true;
+      ((Conn) r).isRelay(isRelay -> beam.main.post(() -> {
+        relayChecking = false;
+        relay = isRelay;
+        ui();
+        if (route != r || !active()) return;
+        Runnable go = () -> { relayChecked = r; startPump(r, i0, off0); };
+        if (!isRelay || relayOk || !beam.prefs.relayAsk) { if (isRelay) relayOk = true; go.run(); return; }
+        beam.askRelay(this, yes -> {
+          if (!active()) return;
+          if (yes) { relayOk = true; go.run(); }
+          else fail("You chose not to send it through the relay");
+        });
+      }));
+      return;
+    }
     if (i0 < 0 || i0 > items.size() || (i0 < items.size() && off0 > items.get(i0).size)) { fail("Bad resume point"); return; }
     pumpRoute = r;
     everOpen = true;
@@ -662,6 +687,36 @@ final class Transfer {
     Conn(int gen) { this.gen = gen; }
 
     public boolean direct() { return false; }
+
+    /** Is this connection going through the relay? Looks at the candidate pair WebRTC chose. */
+    void isRelay(java.util.function.Consumer<Boolean> done) {
+      try {
+        pc.getStats(report -> {
+          boolean relay = false;
+          try {
+            java.util.Map<String, org.webrtc.RTCStats> m = report.getStatsMap();
+            org.webrtc.RTCStats pair = null;
+            for (org.webrtc.RTCStats st : m.values()) {
+              if (!"transport".equals(st.getType())) continue;
+              Object id = st.getMembers().get("selectedCandidatePairId");
+              if (id != null && m.get(id.toString()) != null) pair = m.get(id.toString());
+            }
+            if (pair == null) for (org.webrtc.RTCStats st : m.values()) {
+              java.util.Map<String, Object> f = st.getMembers();
+              if ("candidate-pair".equals(st.getType()) && "succeeded".equals(String.valueOf(f.get("state"))) && Boolean.TRUE.equals(f.get("nominated"))) { pair = st; break; }
+            }
+            if (pair != null) for (String k : new String[] { "localCandidateId", "remoteCandidateId" }) {
+              Object cid = pair.getMembers().get(k);
+              org.webrtc.RTCStats c = cid == null ? null : m.get(cid.toString());
+              if (c != null && "relay".equals(String.valueOf(c.getMembers().get("candidateType")))) relay = true;
+            }
+          } catch (Exception ignored) {}
+          done.accept(relay);
+        });
+      } catch (Exception e) {
+        done.accept(false);
+      }
+    }
 
     public boolean usable() {
       try {

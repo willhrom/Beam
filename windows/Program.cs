@@ -275,11 +275,14 @@ namespace Beam
             core.Navigate(Program.Server + "/?app=windows");
         }
 
-        bool IsOurs(string uri)
-        {
-            if (uri.StartsWith("blob:") || uri.StartsWith("about:") || uri.StartsWith("data:")) return true;
-            return Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == server.Scheme && u.Host == server.Host;
-        }
+        /// <summary>Beam's own server. Only it may talk to the app (save keys, files, settings…).</summary>
+        bool IsServer(string uri) =>
+            Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == server.Scheme && u.Host == server.Host && u.Port == server.Port;
+
+        /// <summary>What the window may show: Beam's server, plus downloads Beam makes itself (blob:) and blank pages.
+        /// Never data: pages, which could otherwise run their own script inside Beam's window.</summary>
+        bool IsOurs(string uri) =>
+            uri.StartsWith("blob:" + server.GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
 
         static void OpenExternal(string uri)
         {
@@ -546,7 +549,7 @@ namespace Beam
         // ---------- bridge from the page ----------
         void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
-            if (!IsOurs(e.Source)) return;
+            if (!IsServer(e.Source)) return; // only Beam's own page, never a blob:, data: or other page
             JsonElement d;
             try { d = JsonDocument.Parse(e.WebMessageAsJson).RootElement; } catch { return; }
             string Str(string name) => d.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

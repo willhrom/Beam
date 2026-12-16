@@ -489,7 +489,8 @@ async function sendItems(peer, files, text, opts = {}) {
     blobs.push(b);
   }
   if (!items.length) return;
-  const t = { tid: randId(), dir: "out", peer, items, blobs, total: items.reduce((a, b) => a + b.size, 0), done: 0, state: "preparing", gen: 0, sentText: text || "", sync: opts.sync || undefined };
+  const t = { tid: randId(), dir: "out", peer, items, blobs, total: items.reduce((a, b) => a + b.size, 0), done: 0, state: "preparing", gen: 0, sentText: text || "", sync: opts.sync || undefined,
+    auto: !!(opts.sync || opts.drop) }; // auto: sent by a synced or drop folder, with nobody there to ask
   S.tx.set(t.tid, t);
   renderTx(t);
   setTimeout(() => { if (t.state === "waiting") { wsSend({ t: "signal", to: peer.id, data: { k: "cancel", tid: t.tid } }); fail(t, "No response"); } }, OFFER_TIMEOUT);
@@ -512,7 +513,12 @@ async function connectOut(t, mode) {
     if (m.t === "from") {
       if (t.pumping === gen) return; // one sender loop per connection
       t.pumping = gen;
-      pump(t, gen, m.i | 0, Math.max(0, Number(m.off) || 0)).catch(() => { if (live()) dropped(t, gen); });
+      // Before any data moves: is this connection going through the relay? If so, ask first.
+      relayGate(t, pc).then((go) => {
+        if (!live()) return;
+        if (go) pump(t, gen, m.i | 0, Math.max(0, Number(m.off) || 0)).catch(() => { if (live()) dropped(t, gen); });
+        else fail(t, "You chose not to send it through the relay");
+      });
     }
     else if (m.t === "ok") finish(t);
     else if (m.t === "cancel") fail(t, "Cancelled");
@@ -876,6 +882,8 @@ function setupReceive(t, dc, gen) {
   const opened = () => {
     if (!live() || sentFrom) return;
     sentFrom = true;
+    // Show "via relay" on the card when the sender couldn't reach us directly.
+    if (t.pc) viaRelay(t.pc).then((r) => { if (r !== t.relay) { t.relay = r; renderTx(t); } });
     t.state = "receiving";
     t.pausedAt = null;
     renderTx(t);
@@ -1183,7 +1191,7 @@ function syncAccepted(sid, ok) {
 async function dropSend(files, to, batch, folder) {
   const peer = S.peers.find((p) => p.id === to);
   if (!peer || !files.length) return native && native.postMessage({ op: "dropDone", batch, result: peer ? "done" : "offline" });
-  const t = await sendItems(peer, files, null);
+  const t = await sendItems(peer, files, null, { drop: true });
   if (t) { t.dropBatch = batch; t.dropFolder = folder; } else native.postMessage({ op: "dropDone", batch, result: "failed" });
 }
 function dropReport(t, result) {
@@ -1361,6 +1369,76 @@ function fail(t, why) {
   renderTx(t);
   progressFinal(t);
 }
+// ----- the relay (TURN) -----
+// When two devices can't reach each other directly (strict office or phone networks), WebRTC falls back
+// to the relay. It's still end-to-end encrypted, but slower, and every byte counts toward the relay's
+// usage. So before a transfer starts sending through it, Beam says so and asks.
+
+/** Is this connection going through the relay? Looks at the candidate pair WebRTC actually chose. */
+async function viaRelay(pc) {
+  try {
+    const stats = await pc.getStats();
+    let pair = null;
+    stats.forEach((r) => { if (r.type === "transport" && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId) || pair; });
+    // Safari doesn't always say which pair was chosen: take the nominated pair that works.
+    if (!pair) stats.forEach((r) => { if (r.type === "candidate-pair" && r.state === "succeeded" && (r.nominated || r.selected) && !pair) pair = r; });
+    if (!pair) return false;
+    const local = stats.get(pair.localCandidateId), remote = stats.get(pair.remoteCandidateId);
+    return [local, remote].some((c) => c && c.candidateType === "relay");
+  } catch {
+    return false;
+  }
+}
+
+/** Resolves true to send, false to stop. Asks once per transfer (a resume over the relay doesn't ask again). */
+async function relayGate(t, pc) {
+  t.relay = await viaRelay(pc);
+  renderTx(t);
+  if (!t.relay || t.relayOk || !store.get("relayAsk", true)) return true;
+  // Sent by a synced or drop folder: nobody's there to ask, so go ahead and say so.
+  if (t.auto) { t.relayOk = true; toast(`Sending to ${t.peer.name} through the relay`); return true; }
+  return askRelay(t);
+}
+
+function askRelay(t) {
+  return new Promise((res) => {
+    let answered = false;
+    const answer = (go) => {
+      if (answered) return;
+      answered = true;
+      t.relayAsking = false;
+      if (go) t.relayOk = true;
+      if ($("#sheet").dataset.relay === t.tid) { $("#sheet").dataset.relay = ""; closeSheet(); }
+      if (native) native.postMessage({ op: "unnotify", tag: "relay-" + t.tid });
+      renderTx(t);
+      res(go);
+    };
+    t.relayAsking = true;
+    t.relayAnswer = answer;
+    renderTx(t);
+    // Beam's window may be hidden (Mac/Windows tray, or sent from the right-click menu): bring it up.
+    if (native && document.hidden) native.postMessage({ op: "show" });
+    notify("relay-" + t.tid, "Send through the relay?", `${t.peer.name} can't be reached directly from this network.`, false);
+    openSheet(`<div class="relay-ask">
+      <i class="ico big">${SET_ICONS.test}</i>
+      <h2>Send through the relay?</h2>
+      <p><b>${esc(t.peer.name)}</b> can't be reached directly from this network, so ${t.total ? `these <b>${fmtSize(t.total)}</b> would` : "this would"} go through Beam's relay server instead.</p>
+      <ul class="drop-notes">
+        <li>It stays end-to-end encrypted: the relay only passes along scrambled data and can't read it.</li>
+        <li>It's usually slower than a direct connection.</li>
+        <li>Everything sent counts toward the relay's data allowance.</li>
+      </ul>
+      <label class="opt"><span>Don't ask again<small>Always use the relay when it's the only way</small></span><input type="checkbox" class="toggle" id="rlNo"></label>
+      <div class="actions"><button class="btn ghost" id="rlStop">Don't send</button><button class="btn primary" id="rlGo">Send through relay</button></div>
+    </div>`, () => answer(false));
+    $("#sheet").dataset.relay = t.tid;
+    $("#rlGo").onclick = () => { if ($("#rlNo").checked) store.set("relayAsk", false); answer(true); };
+    $("#rlStop").onclick = () => answer(false);
+    // The transfer was cancelled or failed some other way while we were asking.
+    const watch = setInterval(() => { if (["done", "failed"].includes(t.state) || !S.tx.has(t.tid)) { clearInterval(watch); answer(false); } else if (answered) clearInterval(watch); }, 500);
+  });
+}
+
 function cancelTx(t) {
   if (["waiting", "preparing", "paused", "reconnecting"].includes(t.state)) wsSend({ t: "signal", to: t.peer.id, data: { k: "cancel", tid: t.tid } });
   fail(t, "Cancelled");
@@ -1733,6 +1811,11 @@ function txTitle(t) {
   return describeItems(t.items);
 }
 function txLine(t) {
+  const line = txLine0(t);
+  if (t.relayAsking) return "Waiting for you to allow the relay";
+  return t.relay && !["done", "failed"].includes(t.state) ? line + " · via relay" : line;
+}
+function txLine0(t) {
   const n = t.peer.name;
   switch (t.state) {
     case "preparing": return "Getting ready to send to " + n;
@@ -1817,6 +1900,7 @@ function renderTx(t) {
   }
   let btns = "";
   if (t.state === "asking") btns = `<button class="btn primary small" data-act="accept">Accept</button><button class="btn ghost small" data-act="decline">Decline</button>`;
+  else if (t.relayAsking) btns = `<button class="btn primary small" data-act="relay-go">Use relay</button><button class="btn ghost small" data-act="relay-no">Don't send</button>`;
   else if (!["done", "failed"].includes(t.state)) btns = `<button class="btn ghost small" data-act="cancel">Cancel</button>`;
   else btns = (t.state === "failed" && t.dir === "out" && t.blobs && t.reason !== "Declined" ? `<button class="btn ghost small" data-act="again">Send again</button>` : "") +
     `<button class="btn ghost small icon" data-act="clear" aria-label="Remove from list">✕</button>`;
@@ -1830,6 +1914,8 @@ function renderTx(t) {
       if (a === "accept") accept(t, true);
       else if (a === "decline") decline(t);
       else if (a === "cancel") cancelTx(t);
+      else if (a === "relay-go" && t.relayAnswer) t.relayAnswer(true);
+      else if (a === "relay-no" && t.relayAnswer) t.relayAnswer(false);
       else if (a === "again") sendAgain(t);
       else if (a === "clear") { for (const r of t.received || []) if (r.url) URL.revokeObjectURL(r.url); S.tx.delete(t.tid); renderTxList(); }
     }));
@@ -2436,6 +2522,10 @@ function receivingPage() {
       <label class="opt"><span>Auto-accept<small>What they send arrives without asking</small></span><input type="checkbox" class="toggle" id="aa" ${S.autoAccept ? "checked" : ""}></label>
       <label class="opt"><span>Open links automatically<small>A link sent from one of your devices opens in your browser</small></span><input type="checkbox" class="toggle" id="ol" ${S.openLinks !== false ? "checked" : ""}></label>
     </div>
+    <h3>Relay</h3>
+    <div class="group">
+      <label class="opt"><span>Ask before using the relay<small>When a device can't be reached directly, check with you before sending through Beam's relay server</small></span><input type="checkbox" class="toggle" id="ra" ${store.get("relayAsk", true) ? "checked" : ""}></label>
+    </div>
     ${!native && "Notification" in window && Notification.permission !== "granted" ? '<h3>Alerts</h3><div class="group"><div class="opt"><span>Notifications<small>Alerts when this tab is in the background</small></span><button class="btn ghost small" id="nt">Enable</button></div></div>' : ""}`,
   () => {
     if ($("#sdPick")) $("#sdPick").onclick = () => native.postMessage({ op: "pickSaveDir" });
@@ -2487,7 +2577,7 @@ function accountPage() {
   settingsPage("Account", `
     <div class="group">
       <div class="opt"><span>${S.user ? esc(S.user.name) : "Not signed in"}<small>${S.user ? "Username " + esc(S.user.username) + (S.user.admin ? ". You manage this Beam" : "") : ""}</small></span></div>
-      ${S.user && S.user.admin ? navRow("ppl", "people", "Manage people", "Add people, reset PINs, sign out devices") : ""}
+      ${S.user && S.user.admin ? navRow("ppl", "people", "Manage people", S.user.owner ? "Add people, reset PINs, sign out devices" : "See who uses Beam, sign out devices") : ""}
       ${navRow("cpin", "pin", "Change PIN", "")}
     </div>
     <div class="group">${navRow("sout", "out", "Sign out of this device", "", "danger")}</div>`,
@@ -2563,7 +2653,8 @@ async function connectionTest() {
 
 function saveSettings() {
   // Every field is optional: each Settings page has only some of them.
-  const nm = $("#nm"), nb = $("#nb"), aa = $("#aa"), ol = $("#ol"), cv = $("#cv");
+  const nm = $("#nm"), nb = $("#nb"), aa = $("#aa"), ol = $("#ol"), cv = $("#cv"), ra = $("#ra");
+  if (ra) store.set("relayAsk", ra.checked);
   let changed = false;
   if (nm) { const name = nm.value.trim().slice(0, 40) || S.name; if (name !== S.name) { S.name = name; changed = true; store.set("name", S.name); } }
   if (nb && nb.checked !== S.nearby) { S.nearby = nb.checked; changed = true; store.set("nearby", S.nearby); }
@@ -2746,21 +2837,27 @@ function showChangePin() {
 
 function showPeople() {
   const users = S.adminList || [];
+  // Only the owner (who set Beam up) can add people, reset PINs, remove people or make admins; the
+  // server enforces this too. Other admins can see everyone and sign out devices (not the owner's).
+  const isOwner = !!(S.user && S.user.owner);
+  const ownerRow = users.find((u) => u.owner);
   const rows = users.map((u) => {
     const status = u.status === "invited" ? (u.invite ? `Invited · code <b>${esc(u.invite)}</b>` : "Invite expired") : `${u.devices.length} device${u.devices.length === 1 ? "" : "s"}${u.locked ? " · locked (too many wrong PINs)" : ""}`;
-    const devs = u.devices.map((d) => `<div class="item" style="padding-left:14px"><span>${esc(d.name)} <span class="sub">${d.online ? "online" : "offline"}</span></span><button class="btn ghost small" data-rmdev="${d.id}">Sign out</button></div>`).join("");
+    const canSignOut = isOwner || !u.owner;
+    const devs = u.devices.map((d) => `<div class="item" style="padding-left:14px"><span>${esc(d.name)} <span class="sub">${d.online ? "online" : "offline"}</span></span>${canSignOut ? `<button class="btn ghost small" data-rmdev="${esc(d.id)}">Sign out</button>` : ""}</div>`).join("");
     const self = S.user && u.username === S.user.username;
-    return `<div class="item" style="flex-wrap:wrap"><span style="min-width:0">${esc(u.name)} <span class="sub">${esc(u.username)}${u.admin ? " · admin" : ""}</span><br><span class="sub">${status}</span></span>
-      <span class="row" style="gap:6px;display:flex"><button class="btn ghost small" data-reset="${esc(u.username)}">${u.status === "invited" ? "New code" : "Reset PIN"}</button>${self ? "" : `<button class="btn danger small" data-rm="${esc(u.username)}">Remove</button>`}</span></div>${devs}`;
+    const btns = isOwner ? `<span class="row" style="gap:6px;display:flex"><button class="btn ghost small" data-reset="${esc(u.username)}">${u.status === "invited" ? "New code" : "Reset PIN"}</button>${self || u.owner ? "" : `<button class="btn danger small" data-rm="${esc(u.username)}">Remove</button>`}</span>` : "";
+    return `<div class="item" style="flex-wrap:wrap"><span style="min-width:0">${esc(u.name)} <span class="sub">${esc(u.username)}${u.owner ? " · owner" : u.admin ? " · admin" : ""}</span><br><span class="sub">${status}</span></span>
+      ${btns}</div>${devs}`;
   }).join("");
-  openSheet(`<h2>People</h2><p>Only people you add here can use Beam.</p>
+  openSheet(`<h2>People</h2><p>Only people ${isOwner ? "you add" : "the owner" + (ownerRow ? " (" + esc(ownerRow.name) + ")" : "") + " adds"} here can use Beam.</p>
     <div class="list">${rows || '<div class="item"><span class="sub">Loading…</span></div>'}</div>
-    <h3>Add someone</h3>
+    ${isOwner ? `<h3>Add someone</h3>
     <input type="text" id="np_name" placeholder="Their name">
-    <input type="text" id="np_user" placeholder="Username (e.g. sarah)" autocapitalize="none" style="margin-top:8px">
-    <div class="actions"><button class="btn ghost" id="cx">Done</button><button class="btn primary" id="add">Add</button></div>`, () => { S.adminOpen = false; });
+    <input type="text" id="np_user" placeholder="Username (e.g. sarah)" autocapitalize="none" style="margin-top:8px">` : `<p class="hint">Only the owner can add people, reset PINs or remove people.</p>`}
+    <div class="actions"><button class="btn ghost" id="cx">Done</button>${isOwner ? '<button class="btn primary" id="add">Add</button>' : ""}</div>`, () => { S.adminOpen = false; });
   $("#cx").onclick = closeSheet;
-  $("#add").onclick = () => wsSend({ t: "admin-add", name: $("#np_name").value.trim(), user: $("#np_user").value.trim() });
+  if ($("#add")) $("#add").onclick = () => wsSend({ t: "admin-add", name: $("#np_name").value.trim(), user: $("#np_user").value.trim() });
   document.querySelectorAll("[data-reset]").forEach((b) => (b.onclick = () => wsSend({ t: "admin-reset", user: b.dataset.reset })));
   document.querySelectorAll("[data-rm]").forEach((b) => (b.onclick = () => { if (confirm(`Remove ${b.dataset.rm}? Their devices are signed out right away.`)) wsSend({ t: "admin-remove", user: b.dataset.rm }); }));
   document.querySelectorAll("[data-rmdev]").forEach((b) => (b.onclick = () => wsSend({ t: "admin-remove-device", id: b.dataset.rmdev })));
