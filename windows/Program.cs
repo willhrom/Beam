@@ -1322,6 +1322,9 @@ namespace Beam
                     ExternalLocationUri = new Uri(Installer.Dir + Path.DirectorySeparatorChar),
                     // Beam itself is running with this identity: finish the update when it next restarts.
                     DeferRegistrationWhenPackagesAreInUse = true,
+                    // Replace whatever version is there (older, newer or half-installed) instead of refusing
+                    // with "a higher version of the package is already installed".
+                    ForceUpdateFromAnyVersion = true,
                 };
                 var result = await new PackageManager().AddPackageByUriAsync(new Uri(msixPath), options);
                 return result.IsRegistered || result.ExtendedErrorCode == null ? null : "Windows said: " + (result.ErrorText ?? "unknown error");
