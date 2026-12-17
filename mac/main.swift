@@ -6,6 +6,7 @@ import UserNotifications
 import ServiceManagement
 import UniformTypeIdentifiers
 import CryptoKit
+import IOKit
 import IOKit.ps
 
 let serverURL = URL(string: "__BEAM_URL__")!
@@ -461,7 +462,10 @@ final class RequestCards: NSObject {
     case "android", "iphone", "phone": return "iphone"
     case "ipad", "tablet": return "ipad"
     case "mac", "chromebook", "laptop": return "laptopcomputer"
-    case "windows", "desktop": return "desktopcomputer"
+    case "windows", "desktop", "allinone": return "desktopcomputer"
+    case "mini": return "macmini"
+    case "studio": return "macstudio"
+    case "tower": return "macpro.gen3"
     default: return "globe"
     }
   }
@@ -573,6 +577,7 @@ final class RequestCards: NSObject {
     who.layer?.addSublayer(discLayer)
     let devIcon = NSImageView(frame: NSRect(x: local.minX + 11, y: local.minY + 11, width: d - 22, height: d - 22))
     devIcon.image = NSImage(systemSymbolName: Self.deviceSymbol((info["device"] as? String) ?? ""), accessibilityDescription: nil)
+      ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil) // older macOS without the newer symbols
     devIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
     devIcon.imageScaling = .scaleProportionallyDown
     devIcon.contentTintColor = .white
@@ -1288,21 +1293,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     NSApp.mainMenu = main
   }
 
-  /// "laptop" if this Mac has a built-in battery (MacBook), otherwise "desktop" (iMac, Mac mini, Mac Studio, Mac Pro).
+  /// This Mac's model as Apple names it ("Mac Studio (2022)", "MacBook Pro (14-inch, 2021)"), the same name
+  /// Screen Sharing and System Information show. Apple silicon Macs keep it in the device tree; Intel Macs
+  /// only have an identifier like "iMac20,1", which is turned into "iMac".
+  static func machineModel() -> String {
+    let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+    if entry != 0 {
+      defer { IOObjectRelease(entry) }
+      if let raw = IORegistryEntryCreateCFProperty(entry, "product-name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+         let data = raw as? Data,
+         let name = String(data: data, encoding: .utf8)?.replacingOccurrences(of: "\0", with: "").trimmingCharacters(in: .whitespaces),
+         !name.isEmpty { return clean(name) }
+    }
+    var size = 0
+    sysctlbyname("hw.model", nil, &size, nil, 0)
+    guard size > 0 else { return "" }
+    var buf = [CChar](repeating: 0, count: size)
+    sysctlbyname("hw.model", &buf, &size, nil, 0)
+    let id = String(cString: buf)
+    let family = String(id.prefix { $0.isLetter })
+    let names = ["MacBookPro": "MacBook Pro", "MacBookAir": "MacBook Air", "MacBook": "MacBook", "iMac": "iMac", "iMacPro": "iMac Pro", "Macmini": "Mac mini", "MacPro": "Mac Pro"]
+    return names[family] ?? ""
+  }
+
+  /// Keeps only plain characters, so the name is safe to hand to the page.
+  private static func clean(_ s: String) -> String {
+    String(s.filter { $0.isLetter || $0.isNumber || " (),.-".contains($0) }.prefix(40))
+  }
+
+  /// What this Mac physically is: laptop (MacBook), allinone (iMac), mini, studio, tower (Mac Pro),
+  /// going by its model name, or by whether it has a built-in battery if the name doesn't say.
   static func machineForm() -> String {
+    let m = machineModel().lowercased()
+    if m.contains("macbook") { return "laptop" }
+    if m.hasPrefix("imac") { return "allinone" }
+    if m.contains("mac mini") { return "mini" }
+    if m.contains("mac studio") { return "studio" }
+    if m.contains("mac pro") { return "tower" }
+    return hasBattery() ? "laptop" : "desktop"
+  }
+
+  /// True if this Mac has a built-in battery (a MacBook).
+  static func hasBattery() -> Bool {
     guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-          let arr = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() else { return "desktop" }
+          let arr = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() else { return false }
     for src in (arr as NSArray) {
       guard let desc = IOPSGetPowerSourceDescription(blob, src as AnyObject)?.takeUnretainedValue() else { continue }
-      if ((desc as NSDictionary)["Type"] as? String) == "InternalBattery" { return "laptop" }
+      if ((desc as NSDictionary)["Type"] as? String) == "InternalBattery" { return true }
     }
-    return "desktop"
+    return false
   }
 
   func buildWindow() {
     let config = WKWebViewConfiguration()
     // Tell the page what this Mac is, before any of its code runs, so other devices show the right icon.
-    config.userContentController.addUserScript(WKUserScript(source: "window.beamForm = \"\(Self.machineForm())\";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    config.userContentController.addUserScript(WKUserScript(source: "window.beamForm = \"\(Self.machineForm())\"; window.beamModel = \"\(Self.machineModel())\";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
     config.userContentController.add(self, name: "beam")
     config.userContentController.addScriptMessageHandler(FileReader(self), contentWorld: .page, name: "beamFile")
     config.websiteDataStore = .default()

@@ -36,7 +36,8 @@ final class Beam {
 
   static final class Peer {
     final String id, name, kind, pub;
-    String form;       // what it physically is: phone, tablet, laptop or desktop (null from older apps)
+    String form;       // what it physically is: phone, tablet, laptop, desktop, allinone, mini, studio or tower (null from older apps)
+    String model;      // e.g. "Mac Studio (2022)", when the device knows
     String endpointId; // set when found nearby over Bluetooth
     boolean mine;      // signed in to the same account
     boolean local;     // the server says it's on our network
@@ -286,6 +287,7 @@ final class Beam {
           peer.local = p.optBoolean("local");
           peer.mine = p.optBoolean("mine");
           peer.form = p.isNull("form") ? null : p.optString("form", null);
+          peer.model = p.isNull("model") ? null : p.optString("model", null);
           if (p.optBoolean("offline")) { peer.seen = p.optLong("seen"); away.add(peer); continue; }
           list.add(peer);
           Prefs.Paired pp = prefs.paired.get(peer.id);

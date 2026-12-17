@@ -115,6 +115,91 @@ namespace Beam
         static extern bool AllowSetForegroundWindow(int processId);
     }
 
+    /// What this PC is, from its firmware (SMBIOS): the case type (tower, all-in-one, mini PC, laptop,
+    /// tablet) and the model name ("Surface Laptop 5", "OptiPlex 7090"). Windows' System Information reads the same table.
+    static class Machine
+    {
+        [DllImport("kernel32.dll")] static extern uint GetSystemFirmwareTable(uint provider, uint id, byte[] buf, uint size);
+        static bool loaded;
+        static int chassis = -1;
+        static string maker = "", product = "", version = "";
+
+        static void Load()
+        {
+            if (loaded) return;
+            loaded = true;
+            try
+            {
+                const uint RSMB = 0x52534D42; // "RSMB": the raw SMBIOS table
+                uint n = GetSystemFirmwareTable(RSMB, 0, null, 0);
+                if (n < 8) return;
+                var buf = new byte[n];
+                if (GetSystemFirmwareTable(RSMB, 0, buf, n) != n) return;
+                int end = Math.Min(8 + BitConverter.ToInt32(buf, 4), buf.Length), p = 8;
+                while (p + 4 <= end)
+                {
+                    int type = buf[p], hl = buf[p + 1];
+                    if (hl < 4 || p + hl > end) break;
+                    // After each record's fixed part come its strings, each ending in a zero byte, then one more zero
+                    // (or just two zeros when there are none).
+                    var strings = new List<string>();
+                    int q = p + hl;
+                    if (q + 1 < end && buf[q] == 0 && buf[q + 1] == 0) q += 2;
+                    else
+                        while (q < end)
+                        {
+                            int s0 = q;
+                            while (q < end && buf[q] != 0) q++;
+                            if (q == s0) { q++; break; }
+                            strings.Add(Encoding.ASCII.GetString(buf, s0, q - s0).Trim());
+                            q++;
+                        }
+                    string Str(int i) => i >= 1 && i <= strings.Count ? strings[i - 1] : "";
+                    if (type == 1 && hl > 6) { maker = Str(buf[p + 4]); product = Str(buf[p + 5]); version = Str(buf[p + 6]); }
+                    if (type == 3 && hl > 5 && chassis < 0) chassis = buf[p + 5] & 0x7F;
+                    if (type == 127) break;
+                    p = q;
+                }
+            }
+            catch { }
+        }
+
+        /// laptop, tablet, allinone, mini, tower or desktop.
+        public static string Form()
+        {
+            Load();
+            switch (chassis)
+            {
+                case 8: case 9: case 10: case 14: case 31: return "laptop";  // portable, laptop, notebook, sub-notebook, convertible
+                case 30: case 32: return "tablet";                           // tablet, detachable (Surface Pro)
+                case 13: return "allinone";
+                case 15: case 16: case 35: case 36: return "mini";           // space-saving, lunch box, mini PC, stick PC
+                case 6: case 7: case 17: case 23: return "tower";            // mini tower, tower, main server chassis, rack
+                case 3: case 4: case 5: return HasBattery() ? "laptop" : "desktop";
+            }
+            return HasBattery() ? "laptop" : "desktop"; // unknown case type (e.g. a virtual machine)
+        }
+
+        /// The model name, or "" when the firmware only has a placeholder.
+        public static string Model()
+        {
+            Load();
+            // Lenovo keeps the friendly name ("ThinkPad X1 Carbon Gen 11") in the version field.
+            string m = maker.IndexOf("lenovo", StringComparison.OrdinalIgnoreCase) >= 0 && version.Length > 0 ? version : product;
+            var junk = new[] { "system product name", "to be filled by o.e.m.", "default string", "all series", "not applicable", "none", "x.x", "type1productconfigid" };
+            if (m.Length == 0 || junk.Any(j => m.Equals(j, StringComparison.OrdinalIgnoreCase))) return "";
+            if (System.Text.RegularExpressions.Regex.IsMatch(m, "^[A-Z0-9-]{6,}$")) return ""; // a part number, not a name
+            var clean = new string(m.Where(ch => char.IsLetterOrDigit(ch) || " (),.-".IndexOf(ch) >= 0).ToArray()).Trim();
+            return clean.Length > 40 ? clean.Substring(0, 40) : clean;
+        }
+
+        static bool HasBattery()
+        {
+            try { return Power.GetSystemPowerStatus(out var st) && st.BatteryFlag != 128 && st.BatteryFlag != 255; }
+            catch { return false; }
+        }
+    }
+
     static class Power
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -266,7 +351,7 @@ namespace Beam
             var core = web.CoreWebView2;
             // Tell the page what this PC is (laptop or desktop) before any of its code runs,
             // so other devices show the right icon.
-            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = '" + MachineForm() + "';"); } catch { }
+            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = " + JsonSerializer.Serialize(Machine.Form()) + "; window.beamModel = " + JsonSerializer.Serialize(Machine.Model()) + ";"); } catch { }
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
@@ -293,17 +378,6 @@ namespace Beam
 
         /// <summary>What the window may show: Beam's server, plus downloads Beam makes itself (blob:) and blank pages.
         /// Never data: pages, which could otherwise run their own script inside Beam's window.</summary>
-        /// "laptop" when Windows reports a system battery (most laptops and tablets), otherwise "desktop".
-        static string MachineForm()
-        {
-            try
-            {
-                if (Power.GetSystemPowerStatus(out var st) && st.BatteryFlag != 128 && st.BatteryFlag != 255) return "laptop";
-            }
-            catch { }
-            return "desktop";
-        }
-
         bool IsOurs(string uri) =>
             uri.StartsWith("blob:" + server.GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
 
@@ -1643,6 +1717,8 @@ namespace Beam
             "mac" or "chromebook" or "laptop" => "",
             "windows" or "desktop" => "",
             "ipad" or "tablet" => "",
+            "allinone" => "\uE7F4",                     // monitor
+            "mini" or "studio" or "tower" => "\uE977",  // PC
             _ => "",
         };
 
@@ -2374,6 +2450,8 @@ namespace Beam
             "ipad" or "tablet" => "",                  // tablet
             "mac" or "chromebook" or "laptop" => "",   // laptop
             "windows" or "desktop" => "",               // monitor
+            "allinone" => "\uE7F4",                     // monitor
+            "mini" or "studio" or "tower" => "\uE977",  // PC
             _ => "",                       // globe (a browser)
         };
 

@@ -191,7 +191,7 @@ final class Ui {
 
   /** The line icon for a device: by what it is (form) when it says, otherwise by its system (kind). */
   static int deviceIcon(Context c, String kind, String form) {
-    if ("phone".equals(form) || "tablet".equals(form) || "laptop".equals(form) || "desktop".equals(form))
+    if (form != null && java.util.Arrays.asList("phone", "tablet", "laptop", "desktop", "allinone", "mini", "studio", "tower").contains(form))
       return c.getResources().getIdentifier("ic_d_" + form, "drawable", c.getPackageName());
     String k = "web";
     if (kind != null) switch (kind) {
@@ -243,7 +243,7 @@ final class Ui {
     name.setGravity(Gravity.CENTER);
     box.addView(name, margins(c, -1, -2, 0, 8, 0, 0)); // as wide as its column
     box.setOnLongClickListener(v -> {
-      android.widget.Toast.makeText(c, p.name, android.widget.Toast.LENGTH_LONG).show();
+      android.widget.Toast.makeText(c, p.model != null && !p.model.isEmpty() ? p.name + "\n" + p.model : p.name, android.widget.Toast.LENGTH_LONG).show();
       return true;
     });
     // Only say something when it's worth saying: what's happening, or that it's someone else's device.

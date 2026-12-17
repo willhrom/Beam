@@ -105,7 +105,7 @@ function guessKind() {
 // What this device physically is. The Mac and Windows apps know for sure (a built-in battery means a
 // laptop) and tell the page through window.beamForm; a browser can tell phones and tablets apart.
 function guessForm() {
-  if (native) return ["laptop", "desktop", "tablet"].includes(window.beamForm) ? window.beamForm : null;
+  if (native) return ["laptop", "desktop", "tablet", "allinone", "mini", "studio", "tower"].includes(window.beamForm) ? window.beamForm : null;
   const ua = navigator.userAgent;
   if (/iPhone|iPod/.test(ua)) return "phone";
   if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "tablet";
@@ -291,7 +291,7 @@ async function onServer(m) {
         S.serverVersion = m.v;
       }
       if (GUEST) { wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: store.get("guestName", "") || "Guest", kind, guest: GUEST }); break; }
-      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, form, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
+      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, form, model: native && typeof window.beamModel === "string" ? window.beamModel.slice(0, 40) : undefined, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
       break;
     case "welcome":
       if (m.id !== Id.id) console.warn("server id mismatch");
@@ -1958,11 +1958,15 @@ function byFavorite(peers) {
 
 // ---------- UI ----------
 const ICONS = {
-  phone: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M16 1H8a3 3 0 0 0-3 3v16a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V4a3 3 0 0 0-3-3zm1 19a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h1.5l.5 1h4l.5-1H16a1 1 0 0 1 1 1z"/></svg>',
-  laptop: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10h1.5a.5.5 0 0 1 .5.5v1A2.5 2.5 0 0 1 19.5 19h-15A2.5 2.5 0 0 1 2 16.5v-1a.5.5 0 0 1 .5-.5H4zm2 0v10h12V5z"/></svg>',
-  desktop: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M3 4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-5v2h2a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h2v-2H5a2 2 0 0 1-2-2zm2 0v11h14V4z"/></svg>',
-  tablet: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M18 1H6a3 3 0 0 0-3 3v16a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3V4a3 3 0 0 0-3-3zm1 19a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1zm-7-1.5a1 1 0 1 0 0-2 1 1 0 0 0 0 2z"/></svg>',
-  globe: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm6.93 6h-2.95a15.7 15.7 0 0 0-1.38-3.56A8.03 8.03 0 0 1 18.93 8zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14a8.2 8.2 0 0 1 0-4h3.38a16.5 16.5 0 0 0 0 4zm.81 2h2.95c.32 1.25.78 2.45 1.38 3.56A8 8 0 0 1 5.07 16zM8.02 8H5.07a8 8 0 0 1 4.33-3.56A15.7 15.7 0 0 0 8.02 8zM12 19.96A14.1 14.1 0 0 1 10.09 16h3.82A14.1 14.1 0 0 1 12 19.96zM14.34 14H9.66a14.7 14.7 0 0 1 0-4h4.68a14.7 14.7 0 0 1 0 4zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56zM16.36 14a16.5 16.5 0 0 0 0-4h3.38a8.2 8.2 0 0 1 0 4z"/></svg>',
+  phone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 4a1.5 1.5 0 0 1 1.5 -1.5h6a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1 -1.5 1.5h-6a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M11 18.5h2"/></svg>',
+  laptop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.5a1.5 1.5 0 0 1 1.5 -1.5h11a1.5 1.5 0 0 1 1.5 1.5v8h-14z"/><path d="M2.5 17.5h19l-1 1.5h-17z"/></svg>',
+  desktop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5a1.5 1.5 0 0 1 1.5 -1.5h14a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1 -1.5 1.5h-14a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M12 16v3.5M8.5 20h7"/></svg>',
+  tablet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 4.5a2 2 0 0 1 2 -2h13a2 2 0 0 1 2 2v15a2 2 0 0 1 -2 2h-13a2 2 0 0 1 -2 -2z"/><path d="M10.5 18.5h3"/></svg>',
+  allinone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5a1.5 1.5 0 0 1 1.5 -1.5h15a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-15a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M3 12.5h18"/><path d="M10.5 16l-.8 4h4.6l-.8 -4M8.5 20.5h7"/></svg>',
+  mini: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12.5a1.5 1.5 0 0 1 1.5 -1.5h15a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1 -1.5 1.5h-15a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M3.6 11.3l2.2 -2.8h12.4l2.2 2.8"/><path d="M17 14h.6"/></svg>',
+  studio: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5a1.5 1.5 0 0 1 1.5 -1.5h13a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1 -1.5 1.5h-13a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M4.6 9.3l2.2 -3.3h10.4l2.2 3.3"/><path d="M7.2 16.5h.4M9.2 16.5h.4M13.8 16.5h3"/></svg>',
+  tower: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4a1.5 1.5 0 0 1 1.5 -1.5h7a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1 -1.5 1.5h-7a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M10 6.5h4M10 9h4"/><path d="M12 17.2h.01"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0 -18z"/><path d="M3 12h18M12 3c2.5 2.6 3.6 5.6 3.6 9s-1.1 6.4 -3.6 9c-2.5 -2.6 -3.6 -5.6 -3.6 -9s1.1 -6.4 3.6 -9z"/></svg>',
   gear: '<svg viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h8m6 0h2M4 17h2m6 0h8"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></g></svg>',
   down: '<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m-6-6 6 6 6-6"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 19V5m-6 6 6-6 6 6"/></svg>',
@@ -1975,7 +1979,8 @@ const ICONS = {
   folder: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/></svg>',
 };
 // The icon follows what the device is (form) when it says; older apps only say their system (kind).
-const iconFor = (k, f) => (["phone", "tablet", "laptop", "desktop"].includes(f) ? ICONS[f] : null) || ({ android: ICONS.phone, iphone: ICONS.phone, mac: ICONS.laptop, windows: ICONS.desktop, chromebook: ICONS.laptop, ipad: ICONS.tablet })[k] || ICONS.globe;
+const FORMS = ["phone", "tablet", "laptop", "desktop", "allinone", "mini", "studio", "tower"];
+const iconFor = (k, f) => (FORMS.includes(f) ? ICONS[f] : null) || ({ android: ICONS.phone, iphone: ICONS.phone, mac: ICONS.laptop, windows: ICONS.desktop, chromebook: ICONS.laptop, ipad: ICONS.tablet })[k] || ICONS.globe;
 const formOf = (id) => (S.peers.concat(S.offline || []).find((p) => p.id === id) || {}).form;
 
 function render() {
@@ -2025,7 +2030,8 @@ function render() {
       el.addEventListener("pointerdown", () => FX.pulse(el.querySelector(".avatar"), "tapped", 500));
       fresh.push(el);
     }
-    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; el.title = p.name; el.setAttribute("aria-label", "Send to " + p.name); }
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; el.setAttribute("aria-label", "Send to " + p.name); }
+    el.title = p.model ? `${p.name} · ${String(p.model).slice(0, 40)}` : p.name; // hover shows e.g. "Mac Studio (2022)"
     el.classList.toggle("mine", paired);
     el.classList.toggle("fav", fav);
     el.classList.toggle("offline", off);
