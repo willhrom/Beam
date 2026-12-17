@@ -409,6 +409,7 @@ namespace Beam
         void CheckShareMenu()
         {
             if (!Installer.IsInstalledCopy || !ShareMenu.Available) return;
+            ShareMenu.PlaceIcons(); // also repairs the icons for copies registered before they were placed
             var state = ShareMenu.State();
             shareItem.Visible = state == ShareMenu.Status.Missing;
             if (state == ShareMenu.Status.Current) return;
@@ -1473,7 +1474,7 @@ namespace Beam
     static class ShareMenu
     {
         const string PackageName = "Beam.Share", Publisher = "CN=Beam Share";
-        const string PackageVersion = "1.0.3.0"; // keep in step with identity/AppxManifest.xml
+        const string PackageVersion = "1.0.4.0"; // keep in step with identity/AppxManifest.xml
         public enum Status { Missing, Outdated, Current }
 
         static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam", "identity");
@@ -1516,6 +1517,36 @@ namespace Beam
             catch { return false; }
         }
 
+        /// <summary>
+        /// Puts the package's icons (Assets\*.png and the resources.pri that indexes them) next to Beam.exe.
+        /// With an external location, Windows looks for the files the manifest names (like the logo) in that
+        /// folder, not inside the package, so without these the Share window shows Beam as a blank page.
+        /// </summary>
+        public static void PlaceIcons()
+        {
+            try
+            {
+                var msix = Resource("Beam.share.msix");
+                if (msix == null) return;
+                var root = Path.GetFullPath(Installer.Dir) + Path.DirectorySeparatorChar;
+                using var zip = new System.IO.Compression.ZipArchive(new MemoryStream(msix), System.IO.Compression.ZipArchiveMode.Read);
+                foreach (var e in zip.Entries)
+                {
+                    var name = Uri.UnescapeDataString(e.FullName).Replace('/', Path.DirectorySeparatorChar);
+                    bool icon = name.StartsWith("Assets" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && name.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
+                    if (!icon && !name.Equals("resources.pri", StringComparison.OrdinalIgnoreCase)) continue;
+                    var dest = Path.GetFullPath(Path.Combine(root, name));
+                    if (!dest.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // stay inside Beam's folder
+                    if (File.Exists(dest) && new FileInfo(dest).Length == e.Length) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    using var src = e.Open();
+                    using var dst = File.Create(dest);
+                    src.CopyTo(dst);
+                }
+            }
+            catch { }
+        }
+
         /// <returns>null when Beam is in the Share menu, otherwise what went wrong.</returns>
         public static async Task<string> Register(bool askPermission)
         {
@@ -1549,6 +1580,7 @@ namespace Beam
                     if (!ok || !Trusted(cert)) return "Windows didn't give permission, so Beam can't add itself to the Share menu. You can try again from the Beam icon in the tray.";
                 }
 
+                PlaceIcons();
                 var options = new AddPackageOptions
                 {
                     ExternalLocationUri = new Uri(Installer.Dir + Path.DirectorySeparatorChar),
