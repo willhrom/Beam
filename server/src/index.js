@@ -665,6 +665,33 @@ export class Hub extends DurableObject {
     }
 
     // ---------- admin: managing people ----------
+    // Relay use: devices report what they sent through the relay; the server keeps a total per month,
+    // per person. Everyone sees the total and their own share; the owner and admins also see who used what.
+    if (m.t === "relay-use") {
+      const bytes = Math.floor(Number(m.bytes));
+      if (!(bytes > 0) || bytes > 256 * 2 ** 30 || !this.allow("relay:" + a.id, 120, 3600 * 1000)) return;
+      const key = "relayuse:" + new Date().toISOString().slice(0, 7);
+      const r = (await this.ctx.storage.get(key)) || { total: 0, users: {} };
+      r.total += bytes;
+      r.users[a.user] = (r.users[a.user] || 0) + bytes;
+      await this.ctx.storage.put(key, r);
+      return;
+    }
+    if (m.t === "relay-use-get") {
+      const month = new Date().toISOString().slice(0, 7);
+      const r = (await this.ctx.storage.get("relayuse:" + month)) || { total: 0, users: {} };
+      const out = { t: "relay-use", month, total: r.total, mine: r.users[a.user] || 0 };
+      if (a.admin) {
+        const people = [];
+        for (const [u, bytes] of Object.entries(r.users)) {
+          const rec = await this.ctx.storage.get("user:" + u);
+          people.push({ name: rec ? rec.name : u, bytes });
+        }
+        out.people = people.sort((x, y) => y.bytes - x.bytes);
+      }
+      return send(ws, out);
+    }
+
     if (m.t && m.t.startsWith("admin-")) {
       // Re-read from storage: admin rights can change while a device stays connected.
       const me = await this.ctx.storage.get("user:" + a.user);

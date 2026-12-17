@@ -259,6 +259,10 @@ final class Beam {
         iceAt = System.currentTimeMillis();
         changed();
         break;
+      case "relay-use":
+        relayUse = m;
+        event("relay-use", m);
+        break;
       case "ice": {
         JSONArray fresh = m.optJSONArray("ice");
         if (fresh != null && fresh.length() > 0) { ice = fresh; iceAt = System.currentTimeMillis(); }
@@ -741,6 +745,30 @@ final class Beam {
   boolean isOfflineOnly(String id) { return onlinePeer(id) == null && nearby.peerById(id) != null; }
 
   // ---------- the relay ----------
+  // What this phone sent through the relay, added up and reported to the server every so often; the server
+  // keeps the month's total (shown in Settings → Receiving).
+  private long relayPending;
+  private boolean relayTimer;
+  JSONObject relayUse;
+
+  synchronized void countRelay(long n) {
+    relayPending += n;
+    if (!relayTimer) { relayTimer = true; main.postDelayed(this::flushRelay, 5000); }
+  }
+
+  void flushRelay() {
+    long n;
+    synchronized (this) { relayTimer = false; n = relayPending; }
+    if (n <= 0) return;
+    if (online && ws != null) {
+      try { wsSend(new JSONObject().put("t", "relay-use").put("bytes", n)); synchronized (this) { relayPending -= n; } } catch (Exception ignored) {}
+    } else synchronized (this) { if (!relayTimer) { relayTimer = true; main.postDelayed(this::flushRelay, 15000); } }
+  }
+
+  void askRelayUse() {
+    flushRelay();
+    try { wsSend(new JSONObject().put("t", "relay-use-get")); } catch (Exception ignored) {}
+  }
   /**
    * A transfer is about to send through the relay: ask on screen if Beam is open. With no screen to
    * ask on (sent from the share sheet in the background), go ahead and say so.

@@ -314,6 +314,11 @@ async function onServer(m) {
       if (Array.isArray(m.ice) && m.ice.length) S.ice = m.ice;
       S.iceAt = Date.now();
       render();
+      restoreKept();
+      break;
+    case "relay-use":
+      S.relayUse = m;
+      renderRelayUse();
       break;
     case "ice":
       if (Array.isArray(m.ice) && m.ice.length) { S.ice = m.ice; S.iceAt = Date.now(); }
@@ -483,15 +488,18 @@ async function sendItems(peer, files, text, opts = {}) {
   if (files.length > MAX_ITEMS - 1) { toast(`Sending the first ${MAX_ITEMS - 1} files. Send the rest separately`); files = files.slice(0, MAX_ITEMS - 1); }
   const items = files.map((f) => { const it = { name: cleanName(f.name), size: f.size, type: f.type || "application/octet-stream" }; const p = cleanPath(relPathOf(f)); if (p) it.path = p; if (f.beamMtime) it.mtime = f.beamMtime; if (f.beamCtime) it.ctime = f.beamCtime; return it; });
   const blobs = files.slice();
+  // Where each file lives on this computer (Mac/Windows only), so a restart can reopen it.
+  const srcs = files.map((f) => f.beamSrc || null);
   if (text) {
     const b = new Blob([text], { type: "text/plain" });
     items.push({ name: "Text", size: b.size, type: "text/plain", text: true });
     blobs.push(b);
   }
   if (!items.length) return;
-  const t = { tid: randId(), dir: "out", peer, items, blobs, total: items.reduce((a, b) => a + b.size, 0), done: 0, state: "preparing", gen: 0, sentText: text || "", sync: opts.sync || undefined,
+  const t = { tid: randId(), dir: "out", peer, items, blobs, srcs, total: items.reduce((a, b) => a + b.size, 0), done: 0, state: "preparing", gen: 0, sentText: text || "", sync: opts.sync || undefined,
     auto: !!(opts.sync || opts.drop) }; // auto: sent by a synced or drop folder, with nobody there to ask
   S.tx.set(t.tid, t);
+  keepOut(t);
   renderTx(t);
   setTimeout(() => { if (t.state === "waiting") { wsSend({ t: "signal", to: peer.id, data: { k: "cancel", tid: t.tid } }); fail(t, "No response"); } }, OFFER_TIMEOUT);
   connectOut(t, "offer").catch(() => fail(t, "Couldn't connect"));
@@ -567,6 +575,7 @@ async function pump(t, gen, i0, off0) {
         t.done += part.length;
       }
       off += slab.length;
+      countRelay(t, slab.length);
       renderProgress(t);
     }
     dc.send(JSON.stringify({ t: "eof", i }));
@@ -585,13 +594,13 @@ function dropped(t, gen) {
   t.pausedAt = t.pausedAt || Date.now();
   renderTx(t);
   if (t.dir === "out") { clearTimeout(t.retryTimer); t.retryTimer = setTimeout(() => retry(t), Math.min(30000, 2000 * 2 ** Math.min(t.tries || 0, 4)) + Math.random() * 1000); }
-  else setTimeout(() => { if (t.state === "paused" && Date.now() - t.pausedAt >= RESUME_WINDOW) fail(t, "Connection lost"); }, RESUME_WINDOW + 1000);
+  else waitForSender(t);
 }
 
 function retry(t) {
   clearTimeout(t.retryTimer);
   if (t.state !== "paused") return;
-  if (Date.now() - t.pausedAt > RESUME_WINDOW) return fail(t, "Connection lost");
+  if (Date.now() - t.pausedAt > windowFor(t)) return fail(t, "Connection lost");
   // Wait quietly until we're online and the other device is back, instead of knocking on a closed door.
   const back = S.online && S.peers.some((p) => p.id === t.peer.id);
   if (!back) { t.retryTimer = setTimeout(() => retry(t), 5000); return; }
@@ -716,6 +725,9 @@ async function accept(t, gesture) {
     if (dir) { t.sink = "fs"; t.dirHandle = dir; }
   }
   if (t.inbox) return downloadInbox(t);
+  t.created = Date.now();
+  t.dCur = -1; t.dDone = true; t.dReceived = [];
+  keepIn(t);
   await answerConn(t, t.sdp, t.gen);
 }
 
@@ -796,6 +808,8 @@ async function onResume(from, d) {
   if (!(await verifySig(d.pub, d.sig, `beam-resume|${d.tid}|${Id.id}|${d.sdp}`))) return;
   if (t.state === "done") return wsSend({ t: "signal", to: from, data: { k: "complete", tid: t.tid } });
   if (!["paused", "receiving", "connecting", "reconnecting"].includes(t.state)) return;
+  // After a restart: open the half-received file again and continue at its end.
+  if (t.needReopen && !(await reopenWriter(t))) return fail(t, "Couldn't continue the half-received file");
   t.state = "reconnecting";
   t.pausedAt = t.pausedAt || Date.now();
   renderTx(t);
@@ -813,7 +827,7 @@ function decline(t) {
 }
 
 // Where a received file goes: memory (then a Save link), a folder on disk, or the Mac/Windows app.
-function makeWriter(t, it, index) {
+function makeWriter(t, it, index, opts = {}) {
   if (it.text || t.sink === "memory") {
     let parts = [];
     return {
@@ -829,7 +843,9 @@ function makeWriter(t, it, index) {
   }
   if (t.sink === "native") {
     const nid = t.tid + ":" + index;
-    native.postMessage({ op: "saveBegin", id: nid, name: it.name, path: it.path || "", sync: t.sync || undefined, mtime: it.mtime || undefined, ctime: it.ctime || undefined });
+    // keep: the app remembers this half-received file so it can continue after a restart.
+    // (When resuming, the app has already reopened it: see reopenWriter.)
+    if (!opts.resume) native.postMessage({ op: "saveBegin", id: nid, name: it.name, path: it.path || "", sync: t.sync || undefined, mtime: it.mtime || undefined, ctime: it.ctime || undefined, keep: !!t.keep || undefined });
     // Batch chunks into ~1 MB messages: far fewer hops across the bridge.
     let pend = [], pendBytes = 0;
     const flush = () => {
@@ -847,10 +863,23 @@ function makeWriter(t, it, index) {
     };
   }
   // straight to disk (inside the item's folder path, created as needed)
-  let ws = null, name = it.name;
+  let ws = null, name = it.name, at = 0;
   const ready = (async () => {
     let dir = t.dirHandle;
     for (const part of (it.path || "").split("/").filter(Boolean)) dir = await dir.getDirectoryHandle(part, { create: true });
+    // Picking up after a restart: keep what's already in the file and write on from its end.
+    if (opts.resumeName) {
+      try {
+        const fh = await dir.getFileHandle(opts.resumeName);
+        const size = (await fh.getFile()).size;
+        name = opts.resumeName;
+        ws = await fh.createWritable({ keepExistingData: true });
+        at = Math.min(size, opts.upTo || 0);
+        await ws.truncate(at);
+        await ws.seek(at);
+        return;
+      } catch { ws = null; name = it.name; at = 0; }
+    }
     const dot = it.name.lastIndexOf(".");
     const base = dot > 0 ? it.name.slice(0, dot) : it.name, ext = dot > 0 ? it.name.slice(dot) : "";
     for (let n = 2; ; n++) {
@@ -867,6 +896,7 @@ function makeWriter(t, it, index) {
     await ws.write(parts.length === 1 ? parts[0] : new Blob(parts));
   };
   return {
+    ready, fileName: () => name, at: () => at,
     write: async (b) => { pend.push(b); pendBytes += b.byteLength; if (pendBytes >= 1048576) await flush(); },
     close: async () => { await flush(); await ready; await ws.close(); t.received.push({ name, folder: t.dirHandle.name }); },
     abort: async () => { try { await ready; await ws.abort(); await t.dirHandle.removeEntry(name); } catch {} },
@@ -931,7 +961,9 @@ function setupReceive(t, dc, gen) {
         if (!(t.curDone && m.i === t.cur + 1 && m.off === 0 && m.i < t.items.length)) return fail(t, "Bad data");
         t.cur = m.i; t.got = 0; t.curDone = false;
         const it = t.items[t.cur], idx = t.cur;
-        t.w = makeWriter(t, it, idx);
+        const w = (t.w = makeWriter(t, it, idx));
+        // Remember (once the file really exists) which file is half-done, for a restart.
+        later(async () => { if (w.ready) await w.ready; t.curName = w.fileName ? w.fileName() : ""; t.dCur = idx; t.dDone = false; keepIn(t); });
       } else if (m.t === "eof") {
         const it = t.items[t.cur];
         if (m.i !== t.cur || t.curDone || t.got !== it.size) return fail(t, "File was incomplete");
@@ -939,6 +971,8 @@ function setupReceive(t, dc, gen) {
         const w = t.w;
         t.w = null;
         later(() => w.close());
+        // Only once it's closed on disk does it count as finished (a restart in between redoes it).
+        later(() => { t.dDone = true; t.dReceived = t.received.slice(); keepIn(t); });
         later(() => renderTx(t));
       } else if (m.t === "done") {
         if (!t.curDone || t.cur !== t.items.length - 1) return fail(t, "File was incomplete");
@@ -953,6 +987,7 @@ function setupReceive(t, dc, gen) {
     if (t.got > it.size) return fail(t, "Too much data");
     const w = t.w, buf = e.data;
     later(() => w.write(buf));
+    if (t.keep && Date.now() - (t.keptAt || 0) > 3000) { t.keptAt = Date.now(); later(() => keepIn(t)); }
     renderProgress(t);
   };
 }
@@ -1344,6 +1379,7 @@ function pruneFinished() {
 function finish(t) {
   if (t.state === "done" || t.state === "failed") return;
   t.state = "done";
+  unkeep(t);
   setTimeout(pruneFinished, 0);
   recordHistory(t);
   if (!t.sync) openLinkIfMine(t);
@@ -1361,6 +1397,9 @@ function fail(t, why) {
   if (t.dc && t.dc.readyState === "open") try { t.dc.send(JSON.stringify({ t: "cancel" })); } catch {}
   t.state = "failed";
   t.reason = why;
+  // A restored transfer that never got going again: remove its half-received file, like any failed one.
+  if (t.dir === "in" && t.needReopen && t.sink === "native") native.postMessage({ op: "saveAbort", id: t.tid + ":" + t.cur });
+  unkeep(t);
   setTimeout(pruneFinished, 0);
   if (t.dir === "out" || t.everOpen || t.got) recordHistory(t);
   dropReport(t, why === "Declined" ? "declined" : "failed");
@@ -1439,6 +1478,207 @@ function askRelay(t) {
   });
 }
 
+// ----- picking up after a restart -----
+// Mac and Windows: when Beam (or the whole computer) restarts in the middle of a transfer, it carries on
+// where it stopped once both sides are back, for up to a day. The sender asks the app to reopen the same
+// files (the app only reopens files it handed to Beam itself, and checks they haven't changed size).
+// The receiver keeps the half-received file and continues writing at its end. The details are kept in
+// this device's IndexedDB; nothing extra goes to the server.
+const RESTART_WINDOW = 24 * 3600 * 1000;
+const windowFor = (t) => (t.keep ? RESTART_WINDOW : RESUME_WINDOW);
+const reopenWait = {}, resumeWait = {};
+let keepQueue = Promise.resolve();
+function keepEdit(fn) {
+  keepQueue = keepQueue.then(async () => {
+    const all = (await idbGet("resume").catch(() => null)) || {};
+    fn(all);
+    await idbSet("resume", all);
+  }).catch(() => {});
+  return keepQueue;
+}
+const peerRec = (p) => ({ id: p.id, name: p.name, kind: p.kind, paired: !!p.paired });
+// Sent by hand (not a synced or drop folder) from the Mac or Windows app, with every file's place on disk known.
+const canKeepOut = (t) => !!native && !t.sync && !t.auto && Array.isArray(t.srcs) && t.items.some((it) => !it.text) && t.items.every((it, i) => it.text || t.srcs[i]);
+// Saved straight to disk (the Mac/Windows app, or a chosen folder in Chrome/Edge), not held in memory.
+const canKeepIn = (t) => (t.sink === "native" || t.sink === "fs") && !t.sync && !t.inbox;
+function keepOut(t) {
+  if (!canKeepOut(t)) return;
+  t.keep = true;
+  native.postMessage({ op: "keepFiles", tid: t.tid, srcs: t.items.map((it, i) => (it.text ? null : t.srcs[i])) });
+  const rec = { tid: t.tid, dir: "out", peer: peerRec(t.peer), items: t.items, sentText: t.sentText, created: Date.now() };
+  keepEdit((all) => { all[t.tid] = rec; });
+}
+function keepIn(t) {
+  if (!canKeepIn(t) || ["done", "failed"].includes(t.state)) return;
+  t.keep = true;
+  const half = t.dCur >= 0 && !t.dDone;
+  const rec = {
+    tid: t.tid, dir: "in", peer: peerRec(t.peer), items: t.items, sink: t.sink, gen: t.gen | 0, created: t.created || Date.now(),
+    cur: t.dCur, curDone: t.dDone, got: half ? t.got : 0, name: half ? t.curName || "" : "",
+    received: (t.dReceived || []).map((r) => ({ name: r.name, nid: r.nid, path: r.path, folder: r.folder })),
+  };
+  keepEdit((all) => { all[t.tid] = rec; });
+}
+function unkeep(t) {
+  if (!t.keep) return;
+  t.keep = false;
+  keepEdit((all) => { delete all[t.tid]; });
+  if (t.dir === "out" && native) native.postMessage({ op: "forgetFiles", tid: t.tid });
+}
+
+// Once signed in after starting up: bring back transfers that were interrupted by a restart.
+async function restoreKept() {
+  if (S.restoredKept) return;
+  S.restoredKept = true;
+  const all = (await idbGet("resume").catch(() => null)) || {};
+  for (const r of Object.values(all)) {
+    if (!r || !r.tid || S.tx.has(r.tid)) continue;
+    if (Date.now() - (r.created || 0) > 2 * RESTART_WINDOW) { forgetKept(r); continue; }
+    try { if (r.dir === "out") await restoreOut(r); else await restoreIn(r); } catch { forgetKept(r); }
+  }
+}
+function forgetKept(r) {
+  keepEdit((all) => { delete all[r.tid]; });
+  if (r.dir === "out" && native) native.postMessage({ op: "forgetFiles", tid: r.tid });
+  if (r.dir === "in" && r.sink === "native" && r.cur >= 0 && !r.curDone) native.postMessage({ op: "saveAbort", id: r.tid + ":" + r.cur });
+}
+function reopenFiles(tid) {
+  return new Promise((res) => {
+    const done = (v) => { clearTimeout(timer); delete reopenWait[tid]; res(v); };
+    const timer = setTimeout(() => done(null), 15000);
+    reopenWait[tid] = done;
+    native.postMessage({ op: "reopen", tid });
+  });
+}
+async function restoreOut(r) {
+  if (!native) return forgetKept(r);
+  const files = await reopenFiles(r.tid);
+  const blobs = r.items.map((it, i) => (it.text ? new Blob([r.sentText || ""], { type: "text/plain" }) : files && files[i]));
+  // Every file must still be there, the same size: otherwise starting halfway would make a broken copy.
+  if (!files || blobs.some((b, i) => !b || b.size !== r.items[i].size)) {
+    forgetKept(r);
+    toast(`Couldn't pick up sending to ${r.peer.name}: a file was moved or changed`);
+    return;
+  }
+  const t = {
+    tid: r.tid, dir: "out", peer: r.peer, items: r.items, blobs, srcs: [], total: r.items.reduce((a, b) => a + b.size, 0), done: 0,
+    state: "paused", gen: 0, sentText: r.sentText || "", everOpen: true, pausedAt: Date.now(), keep: true, restored: true, tries: 0,
+  };
+  S.tx.set(t.tid, t);
+  renderTx(t);
+  retry(t);
+}
+async function restoreIn(r) {
+  const t = {
+    tid: r.tid, dir: "in", peer: r.peer, items: r.items, total: r.items.reduce((a, b) => a + b.size, 0), sink: r.sink, gen: r.gen | 0,
+    state: "paused", received: r.received || [], cur: r.cur, curDone: r.curDone, got: r.got || 0, curName: r.name || "",
+    q: Promise.resolve(), keep: true, restored: true, pausedAt: Date.now(), created: r.created,
+    dCur: r.cur, dDone: r.curDone, dReceived: (r.received || []).slice(), needReopen: r.cur >= 0 && !r.curDone,
+  };
+  if (t.sink === "fs") {
+    t.dirHandle = await savedFolder(false).catch(() => null);
+    if (!t.dirHandle) return forgetKept(r);
+  } else if (!native) return forgetKept(r);
+  t.done = doneBefore(t) + (t.needReopen ? t.got : 0);
+  S.tx.set(t.tid, t);
+  renderTx(t);
+  waitForSender(t);
+}
+const doneBefore = (t) => t.items.slice(0, Math.max(0, t.curDone ? t.cur + 1 : t.cur)).reduce((a, b) => a + b.size, 0);
+// A receiver waits this long for the sender to come back, then gives up.
+function waitForSender(t) {
+  setTimeout(() => { if (t.state === "paused" && Date.now() - t.pausedAt >= windowFor(t)) fail(t, "Connection lost"); }, windowFor(t) + 1000);
+}
+function nativeResume(id, upTo) {
+  return new Promise((res) => {
+    const done = (v) => { clearTimeout(timer); delete resumeWait[id]; res(v); };
+    const timer = setTimeout(() => done(-1), 10000);
+    resumeWait[id] = done;
+    native.postMessage({ op: "saveResume", id, off: upTo });
+  });
+}
+// After a restart: open the half-received file again. Whatever is really on disk decides where to go on from.
+async function reopenWriter(t) {
+  const idx = t.cur, it = t.items[idx];
+  try {
+    if (t.sink === "native") {
+      const size = await nativeResume(t.tid + ":" + idx, t.got);
+      if (size >= 0) { t.w = makeWriter(t, it, idx, { resume: true }); t.got = Math.min(size, it.size); }
+      else { t.w = makeWriter(t, it, idx); t.got = 0; } // gone: start that one file again
+    } else {
+      const w = makeWriter(t, it, idx, { resumeName: t.curName, upTo: t.got });
+      await w.ready;
+      t.w = w;
+      t.got = w.at();
+      t.curName = w.fileName();
+    }
+  } catch { return false; }
+  t.done = doneBefore(t) + t.got;
+  t.needReopen = false;
+  return true;
+}
+
+// ----- relay usage -----
+// The sending side adds up what went through the relay and tells the server every so often; the server
+// keeps a total per month (and per person), shown in Settings → Receiving.
+function countRelay(t, bytes) {
+  if (!t.relay || !(bytes > 0)) return;
+  S.relayPending = (S.relayPending || 0) + bytes;
+  if (!S.relayTimer) S.relayTimer = setTimeout(flushRelay, 5000);
+}
+function flushRelay() {
+  clearTimeout(S.relayTimer);
+  S.relayTimer = 0;
+  const bytes = S.relayPending || 0;
+  if (!bytes) return;
+  if (S.online && S.user) { wsSend({ t: "relay-use", bytes }); S.relayPending = 0; }
+  else S.relayTimer = setTimeout(flushRelay, 15000);
+}
+function relayUseText() {
+  const u = S.relayUse;
+  if (!u) return "Checking…";
+  if (!u.total) return "Nothing yet: every transfer has gone directly";
+  const mine = u.mine && u.mine !== u.total ? ` · you: ${fmtSize(u.mine)}` : "";
+  const people = Array.isArray(u.people) && u.people.length > 1 ? ` · ${u.people.map((p) => `${p.name} ${fmtSize(p.bytes)}`).join(", ")}` : mine;
+  return `${fmtSize(u.total)} through the relay${people}`;
+}
+function renderRelayUse() { const el = $("#relayUse"); if (el) el.textContent = relayUseText(); }
+
+// ----- time left -----
+// A smoothed speed (recent seconds count most), so the estimate doesn't jump around with every hiccup.
+function rateOf(t) {
+  if (!["sending", "receiving"].includes(t.state)) { t.rate = null; return 0; }
+  const now = performance.now(), d = shownDone(t);
+  const r = t.rate;
+  if (!r || d < r.d || now - r.at > 10000) { t.rate = { at: now, d, bps: 0, since: now }; return 0; }
+  const dt = now - r.at;
+  if (dt >= 500) {
+    const inst = ((d - r.d) * 1000) / dt;
+    const a = 1 - Math.exp(-dt / 4000);
+    r.bps = r.bps ? r.bps + a * (inst - r.bps) : inst;
+    r.at = now;
+    r.d = d;
+  }
+  return now - r.since > 2500 ? r.bps : 0; // a couple of seconds in, before guessing
+}
+function secondsLeft(t) {
+  const bps = rateOf(t);
+  return bps > 0 && t.total ? Math.max(0, t.total - shownDone(t)) / bps : -1;
+}
+function leftText(sec) {
+  if (sec < 10) return "a few seconds left";
+  if (sec < 60) return `${Math.ceil(sec / 5) * 5} sec left`;
+  if (sec < 3600) { const m = Math.round(sec / 60); return `${m} min left`; }
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return m ? `${h} hr ${m} min left` : `${h} hr left`;
+}
+function etaText(t) {
+  const sec = secondsLeft(t);
+  if (sec < 0) return "";
+  const txt = leftText(sec);
+  return `${txt.charAt(0).toUpperCase() + txt.slice(1)} · ${fmtSize(t.rate.bps)}/s`;
+}
+
 function cancelTx(t) {
   if (["waiting", "preparing", "paused", "reconnecting"].includes(t.state)) wsSend({ t: "signal", to: t.peer.id, data: { k: "cancel", tid: t.tid } });
   fail(t, "Cancelled");
@@ -1474,6 +1714,10 @@ window.beamNative = {
   },
   // Mac app: files from Finder (Services menu, Open With, or dropped on the menu bar icon)
   share(list) { shareFromDesktop((list || []).map(macFile)); },
+  // Mac: the files of an interrupted transfer, opened again after a restart (null = gone).
+  reopened(tid, list) { const done = reopenWait[tid]; if (done) done((list || []).map((f) => (f ? macFile(f) : null))); },
+  // A half-received file was opened again; size is how much of it is on disk (-1: it's gone).
+  resumed(id, size) { const done = resumeWait[id]; if (done) done(Number(size)); },
   action(tag, act) {
     const t = S.tx.get(tag);
     if (!t) return;
@@ -1505,19 +1749,31 @@ if (nativeKind === "windows") native.postMessage({ op: "setConvert", on: S.conve
 // Windows app: files from Explorer arrive as real file handles, so the browser reads them directly.
 if (nativeKind === "windows") {
   window.chrome.webview.addEventListener("message", async (e) => {
+    if (e.data && e.data.op === "reopened") {
+      // The files of an interrupted transfer, opened again after a restart (in the same order).
+      const done = reopenWait[e.data.tid];
+      if (!done) return;
+      const files = new Array(e.data.n | 0).fill(null), hs = e.additionalObjects || [];
+      for (let k = 0; k < hs.length; k++) { try { files[e.data.have[k]] = await hs[k].getFile(); } catch {} }
+      return done(files);
+    }
     if (!e.data || (e.data.op !== "share" && e.data.op !== "dropSend" && e.data.op !== "syncSend")) return;
     const files = [];
-    const walk = async (dir, prefix) => {
+    const paths = Array.isArray(e.data.paths) ? e.data.paths : [];
+    // base: where the shared folder is on disk, so each file's own place is known (for a restart).
+    const walk = async (dir, prefix, base) => {
       if (files.length >= MAX_ITEMS) return;
       for await (const [name, h] of dir) {
-        if (h.kind === "file") { try { const f = await h.getFile(); f.beamPath = prefix + "/" + f.name; files.push(f); } catch {} }
-        else await walk(h, prefix + "/" + name);
+        if (h.kind === "file") { try { const f = await h.getFile(); f.beamPath = prefix + "/" + f.name; if (base) f.beamSrc = base + "\\" + f.name; files.push(f); } catch {} }
+        else await walk(h, prefix + "/" + name, base ? base + "\\" + name : "");
       }
     };
-    for (const h of e.additionalObjects || []) {
+    const hs = e.additionalObjects || [];
+    for (let k = 0; k < hs.length; k++) {
+      const h = hs[k], src = typeof paths[k] === "string" ? paths[k] : "";
       try {
-        if (h.kind === "directory") await walk(h, h.name);
-        else files.push(await h.getFile());
+        if (h.kind === "directory") await walk(h, h.name, src);
+        else { const f = await h.getFile(); if (src) f.beamSrc = src; files.push(f); }
       } catch {}
     }
     if (e.data.op === "syncSend") {
@@ -1557,7 +1813,7 @@ function nativeProgress() {
   native.postMessage({
     op: "progress", show: true, state: paused ? "paused" : "active", dir: t.dir, pct: frac,
     title: (t.dir === "in" ? "Receiving " : "Sending ") + describeItems(t.items),
-    detail: paused ? "Connection lost. Reconnecting…" : (t.dir === "in" ? "From " : "To ") + t.peer.name + (live.length > 1 ? ` and ${live.length - 1} more` : ""),
+    detail: paused ? "Connection lost. Reconnecting…" : (t.dir === "in" ? "From " : "To ") + t.peer.name + (live.length > 1 ? ` and ${live.length - 1} more` : "") + (secondsLeft(t) >= 0 ? " · " + leftText(secondsLeft(t)) : ""),
   });
 }
 // A transfer just ended: show how it went for a moment, unless another one is still running.
@@ -1768,7 +2024,7 @@ function macFile(f) {
       return unb64(b64s).buffer;
     },
   });
-  return { name: f.name, size: f.size, type: f.type || "application/octet-stream", beamPath: f.path ? f.path + "/" + f.name : "", slice };
+  return { name: f.name, size: f.size, type: f.type || "application/octet-stream", beamPath: f.path ? f.path + "/" + f.name : "", beamSrc: f.src || "", slice };
 }
 
 // Dropped folders come as directory entries; walk them and tag each file with its path inside the drop.
@@ -1905,7 +2161,7 @@ function renderTx(t) {
   else btns = (t.state === "failed" && t.dir === "out" && t.blobs && t.reason !== "Declined" ? `<button class="btn ghost small" data-act="again">Send again</button>` : "") +
     `<button class="btn ghost small icon" data-act="clear" aria-label="Remove from list">✕</button>`;
   const side = moving ? `<span class="pct">${pct}%</span>` : t.total && !t.items.every((i) => i.text) ? `<span class="size">${fmtSize(t.total)}</span>` : "";
-  const html = `<div class="tx-head"><span class="tx-ico">${txIcon(t)}</span><div class="tx-text"><div class="title">${esc(txTitle(t))}</div><div class="sub">${esc(txLine(t))}</div></div><div class="tx-side">${one ? oneBtn : side}${btns}</div></div>${body}`;
+  const html = `<div class="tx-head"><span class="tx-ico">${txIcon(t)}</span><div class="tx-text"><div class="title">${esc(txTitle(t))}</div><div class="sub">${esc(txLine(t))}</div>${moving ? '<div class="eta"></div>' : ""}</div><div class="tx-side">${one ? oneBtn : side}${btns}</div></div>${body}`;
   if (el.dataset.html !== html) {
     el.innerHTML = html;
     el.dataset.html = html;
@@ -2141,6 +2397,9 @@ function renderProgress(t) {
     if (bar) bar.style.width = (t.total ? (100 * shownDone(t)) / t.total : 0) + "%";
     const pct = document.querySelector(`[data-tid="${t.tid}"] .pct`);
     if (pct) pct.textContent = (t.total ? Math.floor((100 * shownDone(t)) / t.total) : 0) + "%";
+    // Time left: changes at most once a second, so it's readable.
+    const eta = document.querySelector(`[data-tid="${t.tid}"] .eta`);
+    if (eta && now - (t.etaAt || 0) > 1000) { t.etaAt = now; eta.textContent = etaText(t); }
     if (t.dir === "out") renderRing(t);
   });
 }
@@ -2525,6 +2784,7 @@ function receivingPage() {
     <h3>Relay</h3>
     <div class="group">
       <label class="opt"><span>Ask before using the relay<small>When a device can't be reached directly, check with you before sending through Beam's relay server</small></span><input type="checkbox" class="toggle" id="ra" ${store.get("relayAsk", true) ? "checked" : ""}></label>
+      <div class="item relay-use"><span>Relay use this month<small id="relayUse">${relayUseText()}</small></span></div>
     </div>
     ${!native && "Notification" in window && Notification.permission !== "granted" ? '<h3>Alerts</h3><div class="group"><div class="opt"><span>Notifications<small>Alerts when this tab is in the background</small></span><button class="btn ghost small" id="nt">Enable</button></div></div>' : ""}`,
   () => {
@@ -2533,6 +2793,8 @@ function receivingPage() {
     if (native) native.postMessage({ op: "getSaveDir" });
     if ($("#sf")) $("#sf").onclick = () => pickFolder().then(() => { sheetOnClose = null; receivingPage(); }).catch(() => {});
     if ($("#nt")) $("#nt").onclick = () => Notification.requestPermission().then(() => { sheetOnClose = null; receivingPage(); });
+    flushRelay();
+    wsSend({ t: "relay-use-get" });
   });
 }
 

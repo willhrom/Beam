@@ -1075,6 +1075,39 @@ final class DragStrip: NSView {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// What lets a transfer carry on after Beam or the Mac restarts: which files each outgoing transfer is
+/// sending, and where each half-received file is. Kept in Beam's own folder (resume.json, readable only by
+/// this Mac user); anything older than two days is dropped.
+enum ResumeStore {
+  struct Files: Codable { var srcs: [String?]; var at: Double }
+  struct Part: Codable { var path: String; var at: Double }
+  struct Store: Codable { var files: [String: Files] = [:]; var partials: [String: Part] = [:] }
+  static var cache: Store?
+  static var now: Double { Date().timeIntervalSince1970 * 1000 }
+
+  static func load() -> Store {
+    if let c = cache { return c }
+    var s = Store()
+    if let data = try? Data(contentsOf: MasterKey.dir.appendingPathComponent("resume.json")),
+       let x = try? JSONDecoder().decode(Store.self, from: data) { s = x }
+    let cut = now - 2 * 86_400_000
+    s.files = s.files.filter { $0.value.at >= cut }
+    s.partials = s.partials.filter { $0.value.at >= cut }
+    cache = s
+    return s
+  }
+  static func save(_ s: Store) {
+    cache = s
+    if let data = try? JSONEncoder().encode(s) { MasterKey.writePrivate(data, name: "resume.json") }
+  }
+  static func keepFiles(_ tid: String, _ srcs: [String?]) { var s = load(); s.files[tid] = Files(srcs: srcs, at: now); save(s) }
+  static func files(_ tid: String) -> [String?]? { load().files[tid]?.srcs }
+  static func forgetFiles(_ tid: String) { var s = load(); if s.files.removeValue(forKey: tid) != nil { save(s) } }
+  static func keepPartial(_ id: String, _ path: String) { var s = load(); s.partials[id] = Part(path: path, at: now); save(s) }
+  static func partial(_ id: String) -> String? { load().partials[id]?.path }
+  static func forgetPartial(_ id: String) { var s = load(); if s.partials.removeValue(forKey: id) != nil { save(s) } }
+}
+
 // Lets the page read a shared Finder file piece by piece (so big videos never load all at once).
 final class FileReader: NSObject, WKScriptMessageHandlerWithReply {
   weak var app: AppDelegate?
@@ -1199,7 +1232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
       shared[fid] = u
       let size = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
       let type = UTType(filenameExtension: u.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-      list.append(["fid": fid, "name": u.lastPathComponent, "size": size, "type": type, "path": rel])
+      // src: where it is on this Mac, so the page can ask for it again after a restart (see keepFiles).
+      list.append(["fid": fid, "name": u.lastPathComponent, "size": size, "type": type, "path": rel, "src": u.standardizedFileURL.path])
     }
     if let data = try? JSONSerialization.data(withJSONObject: list), let json = String(data: data, encoding: .utf8) {
       js("beamNative.share(\(json))")
@@ -1431,11 +1465,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                       mtime: (d["mtime"] as? NSNumber)?.doubleValue ?? 0, ctime: (d["ctime"] as? NSNumber)?.doubleValue ?? 0)
       } else {
         startSave(id: id, name: d["name"] as? String ?? "file", path: d["path"] as? String ?? "")
+        // keep: remember where this half-received file is, so it can continue after a restart.
+        if (d["keep"] as? Bool) == true, let s = saves[id] { ResumeStore.keepPartial(id, s.url.path) }
+      }
+    case "saveResume":
+      // Open a half-received file again and go on writing at its end (cut back to what the page knows
+      // it received). Tells the page how much is there; -1 if the file is gone.
+      let upTo = (d["off"] as? NSNumber)?.uint64Value ?? 0
+      guard let p = ResumeStore.partial(id), FileManager.default.fileExists(atPath: p),
+            let h = try? FileHandle(forWritingTo: URL(fileURLWithPath: p)) else { js("beamNative.resumed(\(q(id)), -1)"); break }
+      do {
+        if try h.seekToEnd() > upTo { try h.truncate(atOffset: upTo) }
+        let end = try h.seekToEnd()
+        saves[id] = (h, URL(fileURLWithPath: p))
+        js("beamNative.resumed(\(q(id)), \(end))")
+      } catch {
+        try? h.close()
+        js("beamNative.resumed(\(q(id)), -1)")
+      }
+    case "keepFiles":
+      // The page is sending these files: remember them (only files Beam was handed), so they can be
+      // opened again after a restart. Anything unexpected: don't keep this transfer at all.
+      guard let tid = d["tid"] as? String, !tid.isEmpty, tid.count <= 64, let arr = d["srcs"] as? [Any] else { break }
+      let handed = Set(shared.values.map { $0.standardizedFileURL.path })
+      var srcs: [String?] = []
+      var ok = true
+      for x in arr {
+        guard let p = x as? String else { srcs.append(nil); continue }
+        let path = URL(fileURLWithPath: p).standardizedFileURL.path
+        if !handed.contains(path) || !FileManager.default.fileExists(atPath: path) { ok = false; break }
+        srcs.append(path)
+      }
+      if ok { ResumeStore.keepFiles(tid, srcs) }
+    case "forgetFiles":
+      if let tid = d["tid"] as? String { ResumeStore.forgetFiles(tid) }
+    case "reopen":
+      // Hand the page the files of an interrupted transfer again (null where one is gone).
+      let tid = d["tid"] as? String ?? ""
+      var list: [Any] = []
+      for p in ResumeStore.files(tid) ?? [] {
+        guard let p = p, let v = try? URL(fileURLWithPath: p).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true else {
+          list.append(NSNull())
+          continue
+        }
+        let u = URL(fileURLWithPath: p)
+        let fid = UUID().uuidString
+        shared[fid] = u
+        let type = UTType(filenameExtension: u.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        list.append(["fid": fid, "name": u.lastPathComponent, "size": v.fileSize ?? 0, "type": type, "path": "", "src": p])
+      }
+      if let data = try? JSONSerialization.data(withJSONObject: list), let json = String(data: data, encoding: .utf8) {
+        js("beamNative.reopened(\(q(tid)), \(json))")
       }
     case "saveChunk":
       guard let s = saves[id], let b64 = d["b64"] as? String, let data = Data(base64Encoded: b64) else { return }
       do { try s.handle.write(contentsOf: data) } catch { abortSave(id: id); js("beamNative.saveFailed(\(q(id)))") }
     case "saveEnd":
+      ResumeStore.forgetPartial(id)
       guard let s = saves.removeValue(forKey: id) else { return }
       try? s.handle.close()
       if let ss = syncSaves.removeValue(forKey: id) {
@@ -1697,9 +1783,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
   func abortSave(id: String) {
     syncSaves.removeValue(forKey: id)
-    guard let s = saves.removeValue(forKey: id) else { return }
-    try? s.handle.close()
-    try? FileManager.default.removeItem(at: s.url)
+    let kept = ResumeStore.partial(id)
+    ResumeStore.forgetPartial(id)
+    if let s = saves.removeValue(forKey: id) {
+      try? s.handle.close()
+      try? FileManager.default.removeItem(at: s.url)
+      return
+    }
+    // A half-received file from before a restart that won't be finished: remove it (only one Beam made).
+    if let p = kept { try? FileManager.default.removeItem(atPath: p) }
   }
 
   func js(_ code: String) { web.evaluateJavaScript(code, completionHandler: nil) }

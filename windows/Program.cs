@@ -122,6 +122,8 @@ namespace Beam
         readonly ToolStripMenuItem startupItem = new ToolStripMenuItem("Start with Windows");
         readonly Dictionary<string, (FileStream stream, string path)> saves = new();
         readonly HashSet<string> savedPaths = new(StringComparer.OrdinalIgnoreCase);
+        // Files and folders handed to the page this session: only these can be kept for a restart.
+        readonly HashSet<string> handed = new(StringComparer.OrdinalIgnoreCase);
         readonly Uri server = new Uri(Program.Server);
         bool online, quitting, pageReady;
         public bool Busy;
@@ -466,17 +468,21 @@ namespace Beam
         {
             if (!pageReady || env == null || web.CoreWebView2 == null || (shareQueue.Count == 0 && shareTextQueue == null)) return;
             var handles = new List<object>();
+            var paths = new List<string>(); // same order as the handles: where each one is on disk
             foreach (var p in shareQueue)
             {
                 try
                 {
-                    if (Directory.Exists(p)) handles.Add(env.CreateWebFileSystemDirectoryHandle(p, CoreWebView2FileSystemHandlePermission.ReadOnly));
-                    else handles.Add(env.CreateWebFileSystemFileHandle(p, CoreWebView2FileSystemHandlePermission.ReadOnly));
+                    var full = Path.GetFullPath(p);
+                    if (Directory.Exists(full)) handles.Add(env.CreateWebFileSystemDirectoryHandle(full, CoreWebView2FileSystemHandlePermission.ReadOnly));
+                    else handles.Add(env.CreateWebFileSystemFileHandle(full, CoreWebView2FileSystemHandlePermission.ReadOnly));
+                    paths.Add(full);
+                    handed.Add(full);
                 }
                 catch { }
             }
             shareQueue.Clear();
-            var msg = JsonSerializer.Serialize(new { op = "share", text = shareTextQueue, to = to != null && to.Count > 0 ? to : null });
+            var msg = JsonSerializer.Serialize(new { op = "share", text = shareTextQueue, to = to != null && to.Count > 0 ? to : null, paths });
             shareTextQueue = null;
             if (handles.Count > 0) web.CoreWebView2.PostWebMessageAsJson(msg, handles);
             else web.CoreWebView2.PostWebMessageAsJson(msg);
@@ -618,7 +624,24 @@ namespace Beam
                             d.TryGetProperty("mtime", out var mt) && mt.ValueKind == JsonValueKind.Number ? mt.GetInt64() : 0,
                             d.TryGetProperty("ctime", out var ct) && ct.ValueKind == JsonValueKind.Number ? ct.GetInt64() : 0);
                     else
+                    {
                         StartSave(id, Str("name") ?? "file", Str("path") ?? "");
+                        // keep: remember where this half-received file is, so it can continue after a restart.
+                        if (d.TryGetProperty("keep", out var kp) && kp.ValueKind == JsonValueKind.True && saves.TryGetValue(id, out var started))
+                            ResumeStore.KeepPartial(id, started.path);
+                    }
+                    break;
+                case "saveResume":
+                    ResumeSave(id, d.TryGetProperty("off", out var ro) && ro.ValueKind == JsonValueKind.Number ? ro.GetInt64() : 0);
+                    break;
+                case "keepFiles":
+                    KeepFiles(Str("tid") ?? "", d);
+                    break;
+                case "forgetFiles":
+                    ResumeStore.ForgetFiles(Str("tid") ?? "");
+                    break;
+                case "reopen":
+                    Reopen(Str("tid") ?? "");
                     break;
                 case "saveChunk":
                     if (saves.TryGetValue(id, out var sv))
@@ -636,6 +659,7 @@ namespace Beam
                     }
                     break;
                 case "saveEnd":
+                    ResumeStore.ForgetPartial(id);
                     if (saves.Remove(id, out var done))
                     {
                         done.stream.Dispose();
@@ -1045,8 +1069,63 @@ namespace Beam
         void AbortSave(string id)
         {
             syncSaves.Remove(id);
-            if (!saves.Remove(id, out var s)) return;
-            try { s.stream.Dispose(); File.Delete(s.path); } catch { }
+            var kept = ResumeStore.Partial(id);
+            ResumeStore.ForgetPartial(id);
+            if (saves.Remove(id, out var s)) { try { s.stream.Dispose(); File.Delete(s.path); } catch { } return; }
+            // A half-received file from before a restart that won't be finished: remove it (only one Beam made).
+            if (kept != null) try { File.Delete(kept); } catch { }
+        }
+
+        // ---------- carrying on after a restart ----------
+        /// <summary>Opens a half-received file again and goes on writing at its end (cut back to what the page
+        /// knows it received). Tells the page how much is there; -1 if the file is gone.</summary>
+        void ResumeSave(string id, long upTo)
+        {
+            var path = ResumeStore.Partial(id);
+            if (path == null || !File.Exists(path)) { Js($"beamNative.resumed({Q(id)}, -1)"); return; }
+            try
+            {
+                var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read);
+                if (fs.Length > upTo) fs.SetLength(Math.Max(0, upTo));
+                fs.Seek(0, SeekOrigin.End);
+                saves[id] = (fs, path);
+                Js($"beamNative.resumed({Q(id)}, {fs.Length})");
+            }
+            catch { Js($"beamNative.resumed({Q(id)}, -1)"); }
+        }
+
+        /// <summary>The page is sending these files: remember them (only ones Beam was handed this session,
+        /// or files inside a handed folder), so they can be opened again after a restart.</summary>
+        void KeepFiles(string tid, JsonElement d)
+        {
+            if (tid.Length == 0 || tid.Length > 64 || !d.TryGetProperty("srcs", out var arr) || arr.ValueKind != JsonValueKind.Array) return;
+            var srcs = new List<string>();
+            foreach (var x in arr.EnumerateArray())
+            {
+                if (x.ValueKind != JsonValueKind.String) { srcs.Add(null); continue; }
+                string full;
+                try { full = Path.GetFullPath(x.GetString()); } catch { return; }
+                bool ok = handed.Contains(full) || handed.Any(h => full.StartsWith(h.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+                if (!ok || !File.Exists(full)) return; // anything unexpected: don't keep this transfer at all
+                srcs.Add(full);
+            }
+            ResumeStore.KeepFiles(tid, srcs);
+        }
+
+        /// <summary>Hands the page the files of an interrupted transfer again, as real file handles.</summary>
+        void Reopen(string tid)
+        {
+            var srcs = ResumeStore.Files(tid) ?? new List<string>();
+            var handles = new List<object>();
+            var have = new List<int>();
+            for (int i = 0; i < srcs.Count; i++)
+            {
+                if (srcs[i] == null || !File.Exists(srcs[i])) continue;
+                try { handles.Add(env.CreateWebFileSystemFileHandle(srcs[i], CoreWebView2FileSystemHandlePermission.ReadOnly)); have.Add(i); handed.Add(srcs[i]); } catch { }
+            }
+            var msg = JsonSerializer.Serialize(new { op = "reopened", tid, n = srcs.Count, have });
+            if (handles.Count > 0) web.CoreWebView2.PostWebMessageAsJson(msg, handles);
+            else web.CoreWebView2.PostWebMessageAsJson(msg);
         }
 
         void Js(string code) => web.CoreWebView2?.ExecuteScriptAsync(code);
@@ -1102,6 +1181,57 @@ namespace Beam
     /// installed Beam.exe. Its certificate has to be trusted on the PC first, which needs
     /// admin permission once.
     /// </summary>
+    /// <summary>
+    /// What lets a transfer carry on after Beam or the computer restarts: which files each outgoing
+    /// transfer is sending, and where each half-received file is. Kept in %LOCALAPPDATA%\Beam\resume.json;
+    /// anything older than two days is dropped.
+    /// </summary>
+    static class ResumeStore
+    {
+        public sealed class Entry { public List<string> srcs { get; set; } = new(); public long at { get; set; } }
+        public sealed class Part { public string path { get; set; } = ""; public long at { get; set; } }
+        public sealed class Data
+        {
+            public Dictionary<string, Entry> files { get; set; } = new();
+            public Dictionary<string, Part> partials { get; set; } = new();
+        }
+
+        static string FilePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam", "resume.json");
+        static Data data;
+        static readonly object gate = new();
+        static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        static Data Load()
+        {
+            if (data != null) return data;
+            try { data = JsonSerializer.Deserialize<Data>(File.ReadAllText(FilePath)) ?? new Data(); } catch { data = new Data(); }
+            data.files ??= new(); data.partials ??= new();
+            var cut = Now - 2 * 86400000L;
+            foreach (var k in data.files.Where(x => x.Value == null || x.Value.at < cut).Select(x => x.Key).ToList()) data.files.Remove(k);
+            foreach (var k in data.partials.Where(x => x.Value == null || x.Value.at < cut).Select(x => x.Key).ToList()) data.partials.Remove(k);
+            return data;
+        }
+
+        static void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                var tmp = FilePath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(data));
+                File.Move(tmp, FilePath, true);
+            }
+            catch { }
+        }
+
+        public static void KeepFiles(string tid, List<string> srcs) { lock (gate) { Load().files[tid] = new Entry { srcs = srcs, at = Now }; Save(); } }
+        public static List<string> Files(string tid) { lock (gate) { return Load().files.TryGetValue(tid, out var e) ? e.srcs : null; } }
+        public static void ForgetFiles(string tid) { lock (gate) { if (Load().files.Remove(tid)) Save(); } }
+        public static void KeepPartial(string id, string path) { lock (gate) { Load().partials[id] = new Part { path = path, at = Now }; Save(); } }
+        public static string Partial(string id) { lock (gate) { return Load().partials.TryGetValue(id, out var p) ? p.path : null; } }
+        public static void ForgetPartial(string id) { lock (gate) { if (Load().partials.Remove(id)) Save(); } }
+    }
+
     /// <summary>
     /// "Send with Beam" at the top of the Windows 11 right-click menu. Windows 11 only shows classic
     /// registry verbs (Software\Classes\*\shell) under "Show more options"; the top-level menu asks a COM

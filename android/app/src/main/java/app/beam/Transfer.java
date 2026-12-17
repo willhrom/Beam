@@ -338,6 +338,40 @@ final class Transfer {
     progressUi();
   }
 
+  // ---------- time left ----------
+  // A smoothed speed (recent seconds count most), so the estimate doesn't jump with every hiccup.
+  private long rateAt, rateDone, rateSince;
+  private double bps;
+  private String leftCache = "";
+  private long leftAt;
+
+  /** "3 min left · 12.4 MB/s", or "" until there's enough to go on. Changes at most once a second. */
+  String timeLeft() {
+    if (!SENDING.equals(state) && !RECEIVING.equals(state)) { rateAt = 0; bps = 0; return ""; }
+    long now = android.os.SystemClock.elapsedRealtime(), d = shown();
+    if (rateAt == 0 || d < rateDone || now - rateAt > 10000) { rateAt = now; rateDone = d; rateSince = now; bps = 0; return leftCache = ""; }
+    long dt = now - rateAt;
+    if (dt >= 500) {
+      double inst = (d - rateDone) * 1000.0 / dt, a = 1 - Math.exp(-dt / 4000.0);
+      bps = bps > 0 ? bps + a * (inst - bps) : inst;
+      rateAt = now;
+      rateDone = d;
+    }
+    if (now - leftAt < 1000) return leftCache;
+    leftAt = now;
+    if (now - rateSince < 2500 || bps <= 0 || total <= 0) return leftCache = "";
+    double sec = Math.max(0, total - d) / bps;
+    return leftCache = leftText(sec) + " · " + MainActivity.fmtSize((long) bps) + "/s";
+  }
+
+  static String leftText(double sec) {
+    if (sec < 10) return "A few seconds left";
+    if (sec < 60) return (int) (Math.ceil(sec / 5) * 5) + " sec left";
+    if (sec < 3600) return Math.round(sec / 60) + " min left";
+    long h = (long) (sec / 3600), m = Math.round((sec % 3600) / 60);
+    return m > 0 ? h + " hr " + m + " min left" : h + " hr left";
+  }
+
   /** How far it really is: when sending, bytes still queued in the connection haven't left the phone yet. */
   long shown() {
     long b = 0;
@@ -770,6 +804,7 @@ final class Transfer {
         sendBinary(buf, n);
         sent += n;
         t.addDone(n);
+        if (t.relay) beam.countRelay(n);
       }
       sendText("{\"t\":\"eof\",\"i\":" + i + "}");
     }

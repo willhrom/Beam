@@ -43,6 +43,7 @@ public class MainActivity extends Activity implements Beam.Listener {
   private final java.util.Map<String, View> cards = new java.util.HashMap<>();
   private final java.util.Map<String, String> cardKeys = new java.util.HashMap<>();
   private final java.util.Map<String, ProgressBar> bars = new java.util.HashMap<>();
+  private final java.util.Map<String, TextView> etas = new java.util.HashMap<>();
   private final java.util.Map<String, String> txSeen = new java.util.HashMap<>();
   private final java.util.Set<String> peersSeen = new java.util.HashSet<>();
   private android.widget.FrameLayout overlay;
@@ -263,6 +264,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     else if ("pairing".equals(type)) showPairing();
     else if ("toast".equals(type)) Toast.makeText(this, (String) arg, Toast.LENGTH_SHORT).show();
     else if ("login".equals(type)) showSignIn(null);
+    else if ("relay-use".equals(type)) showRelayUse();
     else if ("relay-ask".equals(type)) {
       Object[] a = (Object[]) arg;
       @SuppressWarnings("unchecked") java.util.function.Consumer<Boolean> answer = (java.util.function.Consumer<Boolean>) a[1];
@@ -364,6 +366,12 @@ public class MainActivity extends Activity implements Beam.Listener {
       }
       ProgressBar bar = bars.get(t.tid);
       if (bar != null && bar.getParent() != null && t.total > 0) bar.setProgress((int) (1000 * t.shown() / t.total));
+      TextView eta = etas.get(t.tid);
+      if (eta != null && eta.getParent() != null) {
+        String left = t.timeLeft();
+        if (!left.contentEquals(eta.getText())) eta.setText(left);
+        eta.setVisibility(left.isEmpty() ? View.GONE : View.VISIBLE);
+      }
       wantCards.add(c);
       if (Transfer.SENDING.equals(t.state) || Transfer.RECEIVING.equals(t.state) || Transfer.FINISHING.equals(t.state)) anyMoving = true;
 
@@ -408,6 +416,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     cards.keySet().retainAll(tids);
     cardKeys.keySet().retainAll(tids);
     bars.keySet().retainAll(tids);
+    etas.keySet().retainAll(tids);
     txSeen.keySet().retainAll(tids);
     for (java.util.Iterator<java.util.Map.Entry<String, View[]>> it = orbits.entrySet().iterator(); it.hasNext(); ) {
       java.util.Map.Entry<String, View[]> e = it.next();
@@ -497,6 +506,12 @@ public class MainActivity extends Activity implements Beam.Listener {
       bar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT2));
       c.addView(bar, Ui.margins(this, -1, Ui.dp(this, 8), 0, 8, 0, 0));
       bars.put(t.tid, bar);
+      // Time left and speed, under the bar (filled in as it goes).
+      TextView eta = Ui.text(this, "", 12, Ui.DIM, false);
+      eta.setFontFeatureSettings("tnum");
+      eta.setVisibility(View.GONE);
+      c.addView(eta, Ui.margins(this, -2, -2, 0, 4, 0, 0));
+      etas.put(t.tid, eta);
     }
 
     if (t.incoming && Transfer.DONE.equals(t.state)) {
@@ -747,6 +762,31 @@ public class MainActivity extends Activity implements Beam.Listener {
   }
 
   // ---------- the relay ----------
+  private TextView relayUseView;
+
+  private String relayUseText() {
+    org.json.JSONObject u = beam.relayUse;
+    if (u == null) return "Checking…";
+    long total = u.optLong("total"), mine = u.optLong("mine");
+    if (total <= 0) return "Nothing yet: every transfer has gone directly";
+    StringBuilder b = new StringBuilder(fmtSize(total) + " through the relay");
+    org.json.JSONArray people = u.optJSONArray("people");
+    if (people != null && people.length() > 1) {
+      b.append(" · ");
+      for (int i = 0; i < people.length(); i++) {
+        org.json.JSONObject p = people.optJSONObject(i);
+        if (p == null) continue;
+        if (i > 0) b.append(", ");
+        b.append(p.optString("name")).append(' ').append(fmtSize(p.optLong("bytes")));
+      }
+    } else if (mine > 0 && mine != total) b.append(" · you: ").append(fmtSize(mine));
+    return b.toString();
+  }
+
+  private void showRelayUse() {
+    if (relayUseView != null) relayUseView.setText(relayUseText());
+  }
+
   private void showRelayAsk(Transfer t, java.util.function.Consumer<Boolean> answer) {
     final boolean[] done = { false };
     java.util.function.Consumer<Boolean> once = yes -> { if (!done[0]) { done[0] = true; answer.accept(yes); } };
@@ -931,7 +971,15 @@ public class MainActivity extends Activity implements Beam.Listener {
     LinearLayout relayGroup = group();
     Switch ra = switchRow(relayGroup, "Ask before using the relay", "When a device can't be reached directly, check with you before sending through Beam's relay server", beam.prefs.relayAsk);
     ra.setOnCheckedChangeListener((v, on) -> { beam.prefs.relayAsk = on; beam.prefs.save(); });
+    LinearLayout ru = Ui.col(this);
+    int rp = Ui.dp(this, 14);
+    ru.setPadding(rp, Ui.dp(this, 10), rp, Ui.dp(this, 10));
+    ru.addView(Ui.text(this, "Relay use this month", 15, Ui.TEXT, false));
+    relayUseView = Ui.text(this, relayUseText(), 12.5f, Ui.DIM, false);
+    ru.addView(relayUseView);
+    relayGroup.addView(ru);
     l.addView(relayGroup);
+    beam.askRelayUse();
     self[0] = showPage("Receiving", l, this::showSettings);
   }
 

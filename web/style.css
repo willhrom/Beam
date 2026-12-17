@@ -563,3 +563,8 @@ button.set-who:focus-visible { outline: 2px solid var(--signal); outline-offset:
 .relay-ask .drop-notes { margin: 8px 0 10px; animation: askin .4s var(--ease-out) .13s both; }
 .relay-ask label.opt { border-top: 1px solid var(--line); animation: askin .4s var(--ease-out) .17s both; }
 .relay-ask .actions { animation: askin .4s var(--ease-out) .2s both; }
+
+/* ---------- time left ---------- */
+.tx .eta { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; margin-top: 1px; min-height: 0; }
+.tx .eta:empty { display: none; }
+.relay-use small { font-variant-numeric: tabular-nums; }
