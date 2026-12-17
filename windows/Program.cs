@@ -115,6 +115,13 @@ namespace Beam
         static extern bool AllowSetForegroundWindow(int processId);
     }
 
+    static class Power
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+        [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+    }
+
     sealed class MainForm : Form
     {
         readonly WebView2 web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(15, 22, 38) };
@@ -257,6 +264,9 @@ namespace Beam
                 return;
             }
             var core = web.CoreWebView2;
+            // Tell the page what this PC is (laptop or desktop) before any of its code runs,
+            // so other devices show the right icon.
+            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = '" + MachineForm() + "';"); } catch { }
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
@@ -283,6 +293,17 @@ namespace Beam
 
         /// <summary>What the window may show: Beam's server, plus downloads Beam makes itself (blob:) and blank pages.
         /// Never data: pages, which could otherwise run their own script inside Beam's window.</summary>
+        /// "laptop" when Windows reports a system battery (most laptops and tablets), otherwise "desktop".
+        static string MachineForm()
+        {
+            try
+            {
+                if (Power.GetSystemPowerStatus(out var st) && st.BatteryFlag != 128 && st.BatteryFlag != 255) return "laptop";
+            }
+            catch { }
+            return "desktop";
+        }
+
         bool IsOurs(string uri) =>
             uri.StartsWith("blob:" + server.GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
 
@@ -1618,10 +1639,10 @@ namespace Beam
 
         static string Glyph(string kind) => kind switch
         {
-            "android" or "iphone" => "",
-            "mac" or "chromebook" => "",
-            "windows" => "",
-            "ipad" => "",
+            "android" or "iphone" or "phone" => "",
+            "mac" or "chromebook" or "laptop" => "",
+            "windows" or "desktop" => "",
+            "ipad" or "tablet" => "",
             _ => "",
         };
 
@@ -2349,10 +2370,10 @@ namespace Beam
 
         static string DeviceGlyph(string kind) => kind switch
         {
-            "android" or "iphone" => "",   // phone
-            "ipad" => "",                  // tablet
-            "mac" or "chromebook" => "",   // laptop
-            "windows" => "",               // monitor
+            "android" or "iphone" or "phone" => "",   // phone
+            "ipad" or "tablet" => "",                  // tablet
+            "mac" or "chromebook" or "laptop" => "",   // laptop
+            "windows" or "desktop" => "",               // monitor
             _ => "",                       // globe (a browser)
         };
 

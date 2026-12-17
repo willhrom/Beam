@@ -102,6 +102,16 @@ function guessKind() {
   if (/CrOS/.test(ua)) return "chromebook";
   return "web";
 }
+// What this device physically is. The Mac and Windows apps know for sure (a built-in battery means a
+// laptop) and tell the page through window.beamForm; a browser can tell phones and tablets apart.
+function guessForm() {
+  if (native) return ["laptop", "desktop", "tablet"].includes(window.beamForm) ? window.beamForm : null;
+  const ua = navigator.userAgent;
+  if (/iPhone|iPod/.test(ua)) return "phone";
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "tablet";
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? "phone" : "tablet";
+  return null; // a computer's browser can't tell a laptop from a desktop
+}
 function defaultName(kind) {
   return { iphone: "iPhone", ipad: "iPad", android: "Android", mac: "Mac", windows: "Windows PC", chromebook: "Chromebook" }[kind] || "Browser";
 }
@@ -191,6 +201,7 @@ const shortId = (id) => (id.slice(0, 4) + "-" + id.slice(4, 8)).toUpperCase();
 
 // ---------- state ----------
 const kind = guessKind();
+const form = guessForm();
 // Opened from a guest QR code / link: no account, just send to the device that made it.
 const GUEST = new URLSearchParams(location.search).get("g") || null;
 if (GUEST) document.documentElement.classList.add("guest-mode");
@@ -280,7 +291,7 @@ async function onServer(m) {
         S.serverVersion = m.v;
       }
       if (GUEST) { wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: store.get("guestName", "") || "Guest", kind, guest: GUEST }); break; }
-      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
+      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, form, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
       break;
     case "welcome":
       if (m.id !== Id.id) console.warn("server id mismatch");
@@ -1249,7 +1260,7 @@ function syncPickDevice() {
   const devs = byFavorite(S.peers).filter((p) => p.mine && (p.kind === "mac" || p.kind === "windows"));
   settingsPage("Sync with…", `
     <p>Pick your other computer. Then choose the folder on this one to keep in sync.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-sto="${p.id}"><i class="ico dev">${iconFor(p.kind)}</i><span>${esc(p.name)}<small>My device</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-sto="${p.id}"><i class="ico dev">${iconFor(p.kind, p.form)}</i><span>${esc(p.name)}<small>My device</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No other computer online</b><small>Open the Beam app on your other Mac or PC (signed in as you), then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; syncSheet(); };
@@ -1370,7 +1381,7 @@ function dropPickDevice() {
   const devs = byFavorite(S.peers).concat(S.offline || []);
   settingsPage("Send new files to…", `
     <p>Pick the device. Next, choose the folder on this ${nativeKind === "windows" ? "PC" : "Mac"} to watch.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${iconFor(p.kind)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${iconFor(p.kind, p.form)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No devices yet</b><small>Open Beam on the device you want files sent to, then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; dropFoldersSheet(); };
@@ -1880,7 +1891,7 @@ if (nativeKind === "windows") {
 function nativeStatus() {
   if (!native) return;
   const busy = [...S.tx.values()].some((t) => !["done", "failed", "asking"].includes(t.state));
-  const peers = S.peers.map((p) => ({ id: p.id, name: p.name, kind: p.kind, mine: !!p.mine || (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) }));
+  const peers = S.peers.map((p) => ({ id: p.id, name: p.name, kind: p.form || p.kind, mine: !!p.mine || (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) }));
   const key = JSON.stringify([S.online, !!S.user, busy, peers]);
   if (key === nativeStatus.last) return;
   nativeStatus.last = key;
@@ -1963,7 +1974,9 @@ const ICONS = {
   text: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M5 4v3h5.5v12h3V7H19V4z"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/></svg>',
 };
-const iconFor = (k) => ({ android: ICONS.phone, iphone: ICONS.phone, mac: ICONS.laptop, windows: ICONS.desktop, chromebook: ICONS.laptop, ipad: ICONS.tablet })[k] || ICONS.globe;
+// The icon follows what the device is (form) when it says; older apps only say their system (kind).
+const iconFor = (k, f) => (["phone", "tablet", "laptop", "desktop"].includes(f) ? ICONS[f] : null) || ({ android: ICONS.phone, iphone: ICONS.phone, mac: ICONS.laptop, windows: ICONS.desktop, chromebook: ICONS.laptop, ipad: ICONS.tablet })[k] || ICONS.globe;
+const formOf = (id) => (S.peers.concat(S.offline || []).find((p) => p.id === id) || {}).form;
 
 function render() {
   document.body.classList.toggle("offline", !S.online);
@@ -1986,7 +1999,7 @@ function render() {
     const fav = isFav(p.id);
     const off = !!p.offline;
     const lookalike = !paired && myNames.has(looks(p.name));
-    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind)}${RING}</div>
+    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind, p.form)}${RING}</div>
       <div class="name">${esc(p.name)}</div><div class="tag ${off ? "" : paired ? "paired" : lookalike ? "warn" : ""}">${off ? "Offline" : paired ? "My device" : lookalike ? "Not your device" : p.kind === "guest" ? "Guest" : "Paired"}</div>`;
     if (!el) {
       el = document.createElement("button");
@@ -2054,7 +2067,7 @@ function pendingLabel() {
 function showRecipients(files, text, title) {
   S.pending = { files, text: text || null };
   render();
-  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${iconFor(p.kind)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
+  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${iconFor(p.kind, p.form)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
     || '<div class="item"><span class="sub">Looking for devices… Open Beam on the other device.</span></div>';
   openSheet(`<h2>${esc(title || "Send " + pendingLabel())}</h2>
     <p>${files.length ? fmtSize(files.reduce((a, f) => a + f.size, 0)) + ". " : ""}Pick one device or several.</p>
@@ -2731,7 +2744,7 @@ function promptIncoming(t) {
   prompts.add(t.tid);
   const what = describeItems(t.items), kind = itemsKind(t.items);
   notify(t.tid, t.peer.name + " wants to send you " + what, (t.total ? fmtSize(t.total) + " · " : "") + "Device " + shortId(t.peer.id), true,
-    { from: t.peer.name, device: t.peer.kind || "", what, kind, size: t.total ? fmtSize(t.total) : "", count: t.items.length, mine: !!t.peer.paired });
+    { from: t.peer.name, device: formOf(t.peer.id) || t.peer.kind || "", what, kind, size: t.total ? fmtSize(t.total) : "", count: t.items.length, mine: !!t.peer.paired });
   if (!$("#sheet").hidden) return; // the transfer card has Accept/Decline too
   const one = t.items.length === 1 ? t.items[0] : null;
   const shown = t.items.slice(0, 4);
@@ -2741,7 +2754,7 @@ function promptIncoming(t) {
   const meta = [t.total ? fmtSize(t.total) : "", one ? FILE_KINDS[kind].label : kind === "folder" ? t.items.length + (t.items.length === 1 ? " file" : " files") : ""].filter(Boolean).join(" · ");
   openSheet(`<div class="ask">
     <div class="ask-from">
-      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${iconFor(t.peer.kind)}</div>
+      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${iconFor(t.peer.kind, formOf(t.peer.id))}</div>
       <h2>${esc(t.peer.name)}</h2>
       <p class="ask-sub">wants to send you</p>
     </div>

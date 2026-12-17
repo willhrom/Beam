@@ -6,6 +6,7 @@ import UserNotifications
 import ServiceManagement
 import UniformTypeIdentifiers
 import CryptoKit
+import IOKit.ps
 
 let serverURL = URL(string: "__BEAM_URL__")!
 let repo = "__REPO__"
@@ -457,10 +458,10 @@ final class RequestCards: NSObject {
 
   static func deviceSymbol(_ kind: String) -> String {
     switch kind {
-    case "android", "iphone": return "iphone"
-    case "ipad": return "ipad"
-    case "mac", "chromebook": return "laptopcomputer"
-    case "windows": return "desktopcomputer"
+    case "android", "iphone", "phone": return "iphone"
+    case "ipad", "tablet": return "ipad"
+    case "mac", "chromebook", "laptop": return "laptopcomputer"
+    case "windows", "desktop": return "desktopcomputer"
     default: return "globe"
     }
   }
@@ -1287,8 +1288,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     NSApp.mainMenu = main
   }
 
+  /// "laptop" if this Mac has a built-in battery (MacBook), otherwise "desktop" (iMac, Mac mini, Mac Studio, Mac Pro).
+  static func machineForm() -> String {
+    guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let arr = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() else { return "desktop" }
+    for src in (arr as NSArray) {
+      guard let desc = IOPSGetPowerSourceDescription(blob, src as AnyObject)?.takeUnretainedValue() else { continue }
+      if ((desc as NSDictionary)["Type"] as? String) == "InternalBattery" { return "laptop" }
+    }
+    return "desktop"
+  }
+
   func buildWindow() {
     let config = WKWebViewConfiguration()
+    // Tell the page what this Mac is, before any of its code runs, so other devices show the right icon.
+    config.userContentController.addUserScript(WKUserScript(source: "window.beamForm = \"\(Self.machineForm())\";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
     config.userContentController.add(self, name: "beam")
     config.userContentController.addScriptMessageHandler(FileReader(self), contentWorld: .page, name: "beamFile")
     config.websiteDataStore = .default()

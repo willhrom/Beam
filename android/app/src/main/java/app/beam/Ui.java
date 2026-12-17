@@ -189,13 +189,30 @@ final class Ui {
     }
   }
 
-  /** A round device bubble with a name underneath, used on the main screen and in the share sheet. */
-  /** One of my devices that's offline: no ring, a grey "Offline" label (dimmed by the caller). */
+  /** The line icon for a device: by what it is (form) when it says, otherwise by its system (kind). */
+  static int deviceIcon(Context c, String kind, String form) {
+    if ("phone".equals(form) || "tablet".equals(form) || "laptop".equals(form) || "desktop".equals(form))
+      return c.getResources().getIdentifier("ic_d_" + form, "drawable", c.getPackageName());
+    String k = "web";
+    if (kind != null) switch (kind) {
+      case "android": case "iphone": k = "phone"; break;
+      case "mac": case "chromebook": k = "laptop"; break;
+      case "windows": k = "desktop"; break;
+      case "ipad": k = "tablet"; break;
+    }
+    return c.getResources().getIdentifier("ic_d_" + k, "drawable", c.getPackageName());
+  }
+
+  /** Lets long names like "NLA_Production_MAC_3" wrap at the underscores instead of mid-word. */
+  static String wrapFriendly(String s) {
+    return s == null ? "" : s.replace("_", "_\u200B").replace("-", "-\u200B");
+  }
+
+  /** One of my devices that's offline: a grey icon, shown in the Offline section (dimmed by the caller). */
   static LinearLayout offlineBubble(Context c, Beam.Peer p) {
     LinearLayout box = peerBubble(c, p, true, null, false);
-    TextView tag = (TextView) box.getChildAt(box.getChildCount() - 1);
-    tag.setText("Offline");
-    tag.setTextColor(DIM);
+    android.widget.FrameLayout circle = (android.widget.FrameLayout) box.getChildAt(0);
+    ((android.widget.ImageView) circle.getChildAt(0)).setImageTintList(android.content.res.ColorStateList.valueOf(DIM));
     return box;
   }
 
@@ -204,27 +221,39 @@ final class Ui {
     box.setGravity(Gravity.CENTER_HORIZONTAL);
     int pad = dp(c, 6);
     box.setPadding(pad, pad, pad, pad);
-    TextView circle = text(c, emoji(p.kind), 30, Color.WHITE, false);
-    circle.setGravity(Gravity.CENTER);
-    GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[] { 0xFF2A3A5C, 0xFF1B2436 });
+    // A quiet round tile with a line icon; a ring appears while something's happening with it.
+    android.widget.FrameLayout circle = new android.widget.FrameLayout(c);
+    GradientDrawable g = new GradientDrawable();
     g.setShape(GradientDrawable.OVAL);
-    if (note != null) g.setStroke(dp(c, 3), ACCENT2);
+    g.setColor(CARD);
+    g.setStroke(note != null ? dp(c, 2.5f) : dp(c, 1), note != null ? ACCENT2 : LINE);
     circle.setBackground(g);
-    box.addView(circle, lp(dp(c, 72), dp(c, 72)));
-    // Long names wrap onto a second line; press and hold to see the whole thing.
-    TextView name = text(c, p.name, 13, TEXT, false);
-    name.setMaxLines(3);
+    android.widget.ImageView icon = new android.widget.ImageView(c);
+    int res = deviceIcon(c, p.kind, p.form);
+    if (res != 0) icon.setImageResource(res);
+    icon.setImageTintList(android.content.res.ColorStateList.valueOf(ACCENT2));
+    icon.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+    circle.addView(icon, new android.widget.FrameLayout.LayoutParams(dp(c, 28), dp(c, 28), Gravity.CENTER));
+    box.addView(circle, lp(dp(c, 64), dp(c, 64)));
+    // Long names wrap onto a second line (at underscores when there are some, up to three lines); press and hold to see the whole thing.
+    TextView name = text(c, wrapFriendly(p.name), 13.5f, TEXT, false);
+    name.setMaxLines(3); // a long name like NLA_Production_MAC_3 shows whole, over three short lines
+    name.setLineSpacing(0, 1.05f);
     name.setEllipsize(android.text.TextUtils.TruncateAt.END);
     name.setGravity(Gravity.CENTER);
-    box.addView(name, margins(c, -1, -2, 0, 6, 0, 0)); // as wide as its column
+    box.addView(name, margins(c, -1, -2, 0, 8, 0, 0)); // as wide as its column
     box.setOnLongClickListener(v -> {
       android.widget.Toast.makeText(c, p.name, android.widget.Toast.LENGTH_LONG).show();
       return true;
     });
-    String label = note != null ? note : (paired ? "My device" : "Paired") + (offline ? " · offline" : "");
-    TextView tag = text(c, label, 11, note != null || paired ? ACCENT2 : DIM, false);
-    tag.setGravity(Gravity.CENTER);
-    box.addView(tag, lp(-2, -2));
+    // Only say something when it's worth saying: what's happening, or that it's someone else's device.
+    // ("My device" under every device was noise: they're all yours unless marked.)
+    String label = note != null ? note : !paired ? "Paired" + (offline ? " · offline" : "") : offline ? "Offline mode" : null;
+    if (label != null) {
+      TextView tag = text(c, label, 11.5f, note != null ? ACCENT2 : DIM, false);
+      tag.setGravity(Gravity.CENTER);
+      box.addView(tag, margins(c, -2, -2, 0, 2, 0, 0));
+    }
     return box;
   }
 }

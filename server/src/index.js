@@ -90,6 +90,7 @@ const normUser = (u) => String(u || "").trim().toLowerCase();
 // Invites: 16 characters (80 random bits), stored only as a hash, good for one day, and dead after
 // 5 wrong tries, so guessing one is hopeless and a leaked old message is useless.
 const INVITE_TTL = 24 * 3600 * 1000;
+const FORMS = ["phone", "tablet", "laptop", "desktop"];
 const INVITE_TRIES = 5;
 const CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I; 32 letters, so x % 32 has no bias
 function randCode(n) {
@@ -377,7 +378,7 @@ export class Hub extends DurableObject {
     for (const [k, u] of users) {
       const username = k.slice(5);
       const devices = [];
-      for (const [dk, d] of devs) if (d.user === username) devices.push({ id: dk.slice(4), name: d.name, kind: d.kind, online: online.has(dk.slice(4)) });
+      for (const [dk, d] of devs) if (d.user === username) devices.push({ id: dk.slice(4), name: d.name, kind: d.kind, form: d.form || null, online: online.has(dk.slice(4)) });
       out.push({
         username, name: u.name, admin: !!u.admin, owner: username === owner,
         status: u.s ? "active" : "invited",
@@ -406,13 +407,13 @@ export class Hub extends DurableObject {
   peersFor(a, all) {
     const list = all
       .filter((p) => this.visible(a, p.a))
-      .map((p) => ({ id: p.a.id, name: p.a.name, kind: p.a.kind, pub: p.a.pub, paired: a.watch.includes(p.a.id), local: p.a.net === a.net, mine: !!a.user && p.a.user === a.user, guest: !!p.a.guest }));
+      .map((p) => ({ id: p.a.id, name: p.a.name, kind: p.a.kind, form: p.a.form || null, pub: p.a.pub, paired: a.watch.includes(p.a.id), local: p.a.net === a.net, mine: !!a.user && p.a.user === a.user, guest: !!p.a.guest }));
     // My own devices that aren't connected right now, so Beam remembers them.
     if (a.offlineList && a.user && this.devs) {
       const online = new Set(all.map((p) => p.a.id));
       for (const [id, d] of this.devs) {
         if (d.user !== a.user || id === a.id || online.has(id)) continue;
-        list.push({ id, name: d.name, kind: d.kind, mine: true, offline: true, seen: d.seen || d.added || 0 });
+        list.push({ id, name: d.name, kind: d.kind, form: d.form || null, mine: true, offline: true, seen: d.seen || d.added || 0 });
       }
     }
     return list;
@@ -526,6 +527,8 @@ export class Hub extends DurableObject {
         pub: m.pub,
         name: clean(m.name, MAX_NAME) || "Device",
         kind: clean(m.kind, 12) || "web",
+        // What the device physically is, so the right icon shows (a Windows laptop, an iMac, a tablet...).
+        form: FORMS.includes(m.form) ? m.form : null,
         nearby: m.nearby !== false,
         watch: (Array.isArray(m.watch) ? m.watch : []).map(String).filter((x) => /^[0-9a-f]{32}$/.test(x)).slice(0, MAX_WATCH),
         net: a.net,
@@ -568,7 +571,7 @@ export class Hub extends DurableObject {
         return;
       }
       me.user = dev.user;
-      if (dev.name !== me.name || dev.kind !== me.kind || !dev.seen || Date.now() - dev.seen > 3600000) await this.putDev(id, { ...dev, name: me.name, kind: me.kind, seen: Date.now() });
+      if (dev.name !== me.name || dev.kind !== me.kind || (dev.form || null) !== me.form || !dev.seen || Date.now() - dev.seen > 3600000) await this.putDev(id, { ...dev, name: me.name, kind: me.kind, form: me.form, seen: Date.now() });
       await this.signedIn(ws, me, rec);
       return;
     }
@@ -594,7 +597,7 @@ export class Hub extends DurableObject {
       await this.ctx.storage.put("meta:hasUsers", true);
       await this.ctx.storage.put("meta:owner", username);
       this.ownerName = username;
-      await this.putDev(a.id, { user: username, name: a.name, kind: a.kind, added: Date.now(), seen: Date.now() });
+      await this.putDev(a.id, { user: username, name: a.name, kind: a.kind, form: a.form || null, added: Date.now(), seen: Date.now() });
       a.user = username;
       return this.signedIn(ws, a, rec);
     }
@@ -665,7 +668,7 @@ export class Hub extends DurableObject {
       if (rec.tfa && rec.tfa.on) this.tfaChanged(username, rec);
       rec.home = [a.net, ...(Array.isArray(rec.home) ? rec.home : []).filter((n) => n !== a.net)].slice(0, 8);
       await this.ctx.storage.put(key, rec);
-      await this.putDev(a.id, { user: username, name: a.name, kind: a.kind, added: Date.now(), seen: Date.now() });
+      await this.putDev(a.id, { user: username, name: a.name, kind: a.kind, form: a.form || null, added: Date.now(), seen: Date.now() });
       a.user = username;
       for (const o of this.sockets())
         if (o.a.user === username && o.a.id !== a.id) send(o.ws, { t: "account-alert", device: a.name, kind: a.kind, at: Date.now() });

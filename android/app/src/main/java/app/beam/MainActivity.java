@@ -34,7 +34,9 @@ public class MainActivity extends Activity implements Beam.Listener {
   private Beam beam;
   private GridLayout peersGrid;
   private TextView status, empty;
-  private android.widget.Button manyBtn;
+  private View manyBtn, statusDot, devicesHead;
+  private TextView offlineHead;
+  private GridLayout offlineGrid;
   private LinearLayout transfers;
   private String peersKey = "";
   // Views kept between redraws, so animations aren't cut short and progress updates are cheap.
@@ -163,23 +165,59 @@ public class MainActivity extends Activity implements Beam.Listener {
     root.setPadding(p, p, p, p);
     sv.addView(root);
 
+    // Header: the name, then a round settings button.
     LinearLayout head = Ui.row(this);
-    TextView title = Ui.text(this, "Beam", 24, Ui.TEXT, true);
+    TextView title = Ui.text(this, "Beam", 28, Ui.TEXT, true);
+    title.setLetterSpacing(-0.01f);
     head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-    head.addView(Ui.button(this, "Settings", 0x18FFFFFF, Ui.TEXT, v -> showSettings()));
+    android.widget.FrameLayout gear = new android.widget.FrameLayout(this);
+    android.graphics.drawable.GradientDrawable gg = new android.graphics.drawable.GradientDrawable();
+    gg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    gg.setColor(0x14FFFFFF);
+    gear.setBackground(gg);
+    android.widget.ImageView gi = new android.widget.ImageView(this);
+    gi.setImageResource(R.drawable.ic_gear);
+    gi.setImageTintList(android.content.res.ColorStateList.valueOf(Ui.TEXT));
+    gear.addView(gi, new android.widget.FrameLayout.LayoutParams(Ui.dp(this, 22), Ui.dp(this, 22), Gravity.CENTER));
+    gear.setContentDescription("Settings");
+    gear.setOnClickListener(v -> showSettings());
+    Fx.squishOnTouch(gear);
+    head.addView(gear, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
     root.addView(head);
 
-    status = Ui.text(this, "", 13, Ui.DIM, false);
-    root.addView(status, Ui.margins(this, -1, -2, 0, 6, 0, 0));
-    manyBtn = Ui.button(this, "Send to several devices", 0x18FFFFFF, Ui.TEXT, v -> chooseWhatMany());
-    manyBtn.setVisibility(View.GONE);
-    root.addView(manyBtn, Ui.margins(this, -2, -2, 0, 10, 0, 0));
+    // Status: a small dot (green online, amber connecting, grey signed out) and one short line.
+    LinearLayout st = Ui.row(this);
+    st.setGravity(Gravity.TOP);
+    statusDot = new View(this);
+    st.addView(statusDot, Ui.margins(this, Ui.dp(this, 8), Ui.dp(this, 8), 1, 6, 8, 0));
+    status = Ui.text(this, "", 14, Ui.DIM, false);
+    st.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+    root.addView(st, Ui.margins(this, -1, -2, 0, 4, 0, 0));
+
+    // "Devices" heading, with "Send to several" as a quiet link on the right.
+    LinearLayout dh = Ui.row(this);
+    dh.addView(sectionLabel("Devices"), new LinearLayout.LayoutParams(0, -2, 1));
+    TextView many = Ui.text(this, "Send to several", 14, Ui.ACCENT2, true);
+    many.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), 0, Ui.dp(this, 8));
+    many.setOnClickListener(v -> chooseWhatMany());
+    many.setVisibility(View.GONE);
+    manyBtn = many;
+    dh.addView(many);
+    devicesHead = dh;
+    root.addView(dh, Ui.margins(this, -1, -2, 0, 26, 0, 4));
 
     peersGrid = new GridLayout(this);
     peersGrid.setColumnCount(3);
-    LinearLayout.LayoutParams gp = Ui.margins(this, -1, -2, 0, 28, 0, 8); // full width: the three columns share it
+    LinearLayout.LayoutParams gp = Ui.margins(this, -1, -2, 0, 4, 0, 8); // full width: the three columns share it
     gp.gravity = Gravity.CENTER_HORIZONTAL;
     root.addView(peersGrid, gp);
+
+    // My devices that aren't on right now, in their own quieter section.
+    offlineHead = sectionLabel("Offline");
+    root.addView(offlineHead, Ui.margins(this, -1, -2, 0, 18, 0, 4));
+    offlineGrid = new GridLayout(this);
+    offlineGrid.setColumnCount(3);
+    root.addView(offlineGrid, Ui.margins(this, -1, -2, 0, 4, 0, 8));
 
     // "Looking for devices": rings keep spreading out of a dot, like the web app's sonar.
     // The sonar and its text sit in the middle of the empty space.
@@ -281,9 +319,13 @@ public class MainActivity extends Activity implements Beam.Listener {
           .setNegativeButton("Later", null).show();
     }
     status.setText(beam.needLogin ? "Sign in to use Beam"
-        : !beam.online ? (beam.nearby.usable() ? "No internet · offline sharing with nearby phones" : "Connecting…")
-        : "Visible as " + beam.prefs.name + " · My devices"
-          + (beam.prefs.enabled ? "" : "\nOnly while Beam is open. To receive when it's closed, turn on \"Stay reachable\" in Settings."));
+        : !beam.online ? (beam.nearby.usable() ? "No internet · sharing with nearby phones" : "Connecting…")
+        : "Online as " + beam.prefs.name
+          + (beam.prefs.enabled ? "" : "\nOnly while Beam is open. Turn on \"Stay reachable\" in Settings to receive when it's closed."));
+    android.graphics.drawable.GradientDrawable sd = new android.graphics.drawable.GradientDrawable();
+    sd.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    sd.setColor(beam.needLogin ? Ui.DIM : beam.online ? Ui.GOOD : beam.nearby.usable() ? Ui.ACCENT2 : 0xFFFFC857);
+    statusDot.setBackground(sd);
 
     // peers: each bubble is rebuilt only when something about that device changed
     List<Beam.Peer> all = beam.allPeers();
@@ -293,7 +335,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     for (Beam.Peer p : all) {
       ids.add(p.id);
       boolean mine = beam.prefs.paired.containsKey(p.id) || p.mine;
-      String k = p.name + "|" + noteFor(p) + "|" + mine + "|" + beam.isOfflineOnly(p.id) + "|" + p.kind + "|" + beam.isFav(p.id);
+      String k = p.name + "|" + noteFor(p) + "|" + mine + "|" + beam.isOfflineOnly(p.id) + "|" + p.kind + "|" + p.form + "|" + beam.isFav(p.id);
       LinearLayout b = bubbles.get(p.id);
       if (b == null || !k.equals(bubbleKeys.get(p.id))) {
         b = Ui.peerBubble(this, p, mine, noteFor(p), beam.isOfflineOnly(p.id));
@@ -306,36 +348,33 @@ public class MainActivity extends Activity implements Beam.Listener {
       if (peersSeen.add(p.id)) Fx.popIn(b, fresh++);
       want.add(b);
     }
-    // My account's devices that are offline: dimmed, after the ones I can send to.
+    // My account's devices that are offline: dimmed, in their own section below.
+    List<View> wantOff = new ArrayList<>();
     for (Beam.Peer p : beam.offline) {
       if (ids.contains(p.id)) continue;
       ids.add(p.id);
-      String k = "off|" + p.name + "|" + p.kind + "|" + beam.isFav(p.id);
+      String k = "off|" + p.name + "|" + p.kind + "|" + p.form + "|" + beam.isFav(p.id);
       LinearLayout b = bubbles.get(p.id);
       if (b == null || !k.equals(bubbleKeys.get(p.id))) {
         b = Ui.offlineBubble(this, p);
         if (beam.isFav(p.id)) Ui.addStar(this, b);
-        b.setAlpha(0.5f);
+        b.setAlpha(0.55f);
         b.setOnClickListener(v -> offlineDevice(p));
         bubbles.put(p.id, b);
         bubbleKeys.put(p.id, k);
       }
       if (peersSeen.add(p.id)) Fx.popIn(b, fresh++);
-      want.add(b);
+      wantOff.add(b);
     }
     bubbles.keySet().retainAll(ids);
     bubbleKeys.keySet().retainAll(ids);
     peersSeen.retainAll(ids);
-    if (!sameChildren(peersGrid, want)) {
-      peersGrid.removeAllViews();
-      for (View v : want) {
-        Fx.detach(v);
-        // Three equal columns that always fit the screen.
-        GridLayout.LayoutParams glp = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
-        glp.width = 0;
-        peersGrid.addView(v, glp);
-      }
-    }
+    fillGrid(peersGrid, want);
+    fillGrid(offlineGrid, wantOff);
+    devicesHead.setVisibility(want.isEmpty() ? View.GONE : View.VISIBLE);
+    peersGrid.setVisibility(want.isEmpty() ? View.GONE : View.VISIBLE);
+    offlineHead.setVisibility(wantOff.isEmpty() ? View.GONE : View.VISIBLE);
+    offlineGrid.setVisibility(wantOff.isEmpty() ? View.GONE : View.VISIBLE);
     empty.setVisibility(all.isEmpty() ? View.VISIBLE : View.GONE);
     emptyBox.setVisibility(all.isEmpty() && beam.offline.isEmpty() ? View.VISIBLE : View.GONE);
     boolean looking = all.isEmpty() && (beam.online || beam.nearby.usable());
@@ -444,6 +483,39 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (g.getChildCount() != want.size()) return false;
     for (int i = 0; i < want.size(); i++) if (g.getChildAt(i) != want.get(i)) return false;
     return true;
+  }
+
+  /** Three equal columns that always fit the screen; rebuilt only when the devices in it change. */
+  private void fillGrid(GridLayout grid, List<View> want) {
+    int spacers = (3 - want.size() % 3) % 3;
+    if (grid.getChildCount() == want.size() + spacers) {
+      boolean same = true;
+      for (int i = 0; i < want.size() && same; i++) same = grid.getChildAt(i) == want.get(i);
+      if (same) return;
+    }
+    grid.removeAllViews();
+    for (View v : want) {
+      Fx.detach(v);
+      GridLayout.LayoutParams glp = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
+      glp.width = 0;
+      glp.setMargins(0, 0, 0, Ui.dp(this, 10));
+      grid.addView(v, glp);
+    }
+    // Keep a partly filled last row lined up to the columns (empty spacers fill the rest).
+    for (int i = 0; i < spacers; i++) {
+      View spacer = new View(this);
+      GridLayout.LayoutParams glp = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
+      glp.width = 0;
+      glp.height = 1;
+      grid.addView(spacer, glp);
+    }
+  }
+
+  /** A small grey heading above a group of devices. */
+  private TextView sectionLabel(String s) {
+    TextView t = Ui.text(this, s.toUpperCase(java.util.Locale.ROOT), 12, Ui.DIM, true);
+    t.setLetterSpacing(0.08f);
+    return t;
   }
 
   private String noteFor(Beam.Peer p) {

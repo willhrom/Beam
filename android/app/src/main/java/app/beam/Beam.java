@@ -36,6 +36,7 @@ final class Beam {
 
   static final class Peer {
     final String id, name, kind, pub;
+    String form;       // what it physically is: phone, tablet, laptop or desktop (null from older apps)
     String endpointId; // set when found nearby over Bluetooth
     boolean mine;      // signed in to the same account
     boolean local;     // the server says it's on our network
@@ -230,7 +231,7 @@ final class Beam {
       case "challenge": {
         JSONObject hello = new JSONObject()
             .put("t", "hello").put("pub", me.pub).put("sig", me.sign("beam-hello:" + m.getString("nonce")))
-            .put("name", prefs.name).put("kind", "android").put("nearby", false).put("watch", new JSONArray(prefs.watch()))
+            .put("name", prefs.name).put("kind", "android").put("form", myForm()).put("nearby", false).put("watch", new JSONArray(prefs.watch()))
             .put("caps", new JSONArray().put("offline").put("inbox"));
         wsSend(hello);
         break;
@@ -284,6 +285,7 @@ final class Beam {
           Peer peer = new Peer(p.getString("id"), p.optString("name", "Device"), p.optString("kind", "web"), p.optString("pub"));
           peer.local = p.optBoolean("local");
           peer.mine = p.optBoolean("mine");
+          peer.form = p.isNull("form") ? null : p.optString("form", null);
           if (p.optBoolean("offline")) { peer.seen = p.optLong("seen"); away.add(peer); continue; }
           list.add(peer);
           Prefs.Paired pp = prefs.paired.get(peer.id);
@@ -688,6 +690,11 @@ final class Beam {
   }
 
   // ---------- account ----------
+  /** "tablet" on a big screen (600dp and up, the usual Android line), otherwise "phone". */
+  String myForm() {
+    return app.getResources().getConfiguration().smallestScreenWidthDp >= 600 ? "tablet" : "phone";
+  }
+
   // Kept in memory only between the PIN step and the two-step code step, then cleared.
   String pendUser, pendPin;
   void login(String user, String pin) {
