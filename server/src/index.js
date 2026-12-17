@@ -2,7 +2,7 @@
 //
 // It never sees file contents. It only:
 //   1. proves each device owns the key its ID comes from (signed challenge),
-//   2. tells devices who is nearby (same network) or paired with them,
+//   2. tells devices which devices they can see: their own account's, and devices they've paired with,
 //   3. passes signed WebRTC offers/answers between devices,
 //   4. hands out short-lived pairing codes.
 // Files then go device-to-device over an encrypted WebRTC data channel whose
@@ -83,18 +83,73 @@ async function checkPin(rec, pin) {
 }
 const validPin = (p) => /^\d{6,12}$/.test(String(p || "")); // for choosing a PIN
 const validUser = (u) => /^[a-z0-9._-]{2,32}$/.test(u);
+// New usernames (setup, adding someone) are stricter: start with a letter or digit, and not one of
+// JavaScript's special property names, which can confuse lookups.
+const goodNewUser = (u) => validUser(u) && /^[a-z0-9]/.test(u) && !["__proto__", "constructor", "prototype", "hasownproperty", "tostring"].includes(u);
 const normUser = (u) => String(u || "").trim().toLowerCase();
-const INVITE_TTL = 7 * 24 * 3600 * 1000;
-function inviteCode() {
-  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
-  const r = crypto.getRandomValues(new Uint8Array(8));
-  const c = [...r].map((x) => abc[x % abc.length]).join("");
-  return c.slice(0, 4) + "-" + c.slice(4);
+// Invites: 16 characters (80 random bits), stored only as a hash, good for one day, and dead after
+// 5 wrong tries, so guessing one is hopeless and a leaked old message is useless.
+const INVITE_TTL = 24 * 3600 * 1000;
+const INVITE_TRIES = 5;
+const CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I; 32 letters, so x % 32 has no bias
+function randCode(n) {
+  const r = crypto.getRandomValues(new Uint8Array(n));
+  return [...r].map((x) => CODE_ABC[x % 32]).join("").match(/.{1,4}/g).join("-");
 }
+const inviteCode = () => randCode(16);
 const normInvite = (c) => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const sha = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+const sameHex = (x, y) => { if (typeof x !== "string" || typeof y !== "string" || x.length !== y.length) return false; let d = 0; for (let i = 0; i < x.length; i++) d |= x.charCodeAt(i) ^ y.charCodeAt(i); return d === 0; };
+async function newInvite() { const code = inviteCode(); return { code, inv: { h: await sha("inv|" + normInvite(code)), exp: Date.now() + INVITE_TTL, tries: 0 } }; }
+async function inviteMatches(inv, code) {
+  if (!inv || inv.exp <= Date.now()) return false;
+  if (inv.code) return normInvite(code) === normInvite(inv.code); // invites made before this update
+  return sameHex(await sha("inv|" + normInvite(code)), inv.h);
+}
+
+// Two-step sign-in with an authenticator app (TOTP, RFC 6238: SHA-1, 6 digits, 30 seconds).
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const b32enc = (u) => { let bits = 0, v = 0, out = ""; for (const x of u) { v = (v << 8) | x; bits += 8; while (bits >= 5) { out += B32[(v >>> (bits - 5)) & 31]; bits -= 5; } } if (bits) out += B32[(v << (5 - bits)) & 31]; return out; };
+const b32dec = (s) => { let bits = 0, v = 0; const out = []; for (const ch of s) { const i = B32.indexOf(ch); if (i < 0) continue; v = (v << 5) | i; bits += 5; if (bits >= 8) { out.push((v >>> (bits - 8)) & 255); bits -= 8; } } return new Uint8Array(out); };
+async function totpAt(secret, step) {
+  const key = await crypto.subtle.importKey("raw", b32dec(secret), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const msg = new Uint8Array(8);
+  new DataView(msg.buffer).setUint32(4, step >>> 0);
+  new DataView(msg.buffer).setUint32(0, Math.floor(step / 2 ** 32));
+  const h = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const o = h[19] & 15;
+  const n = (((h[o] & 127) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]) % 1e6;
+  return String(n).padStart(6, "0");
+}
+/** The time step a 6-digit code matches (allowing a step either side for clock drift), or -1. */
+async function totpStep(secret, code, after = -1) {
+  code = String(code || "").replace(/\s/g, "");
+  if (!/^\d{6}$/.test(code)) return -1;
+  const now = Math.floor(Date.now() / 30000);
+  for (const st of [now, now - 1, now + 1]) if (st > after && sameHex(await totpAt(secret, st), code)) return st;
+  return -1;
+}
+const recoveryCodes = () => Array.from({ length: 10 }, () => randCode(8));
+/** Checks a sign-in's second step against the account: an authenticator code (not reused) or an unused recovery code. Updates rec when it matches. */
+async function secondStep(rec, code) {
+  const st = await totpStep(rec.tfa.k, code, rec.tfa.last ?? -1);
+  if (st >= 0) { rec.tfa.last = st; return true; }
+  const n = normInvite(code);
+  if (n.length !== 8) return false;
+  const h = await sha("rec|" + n);
+  const i = (rec.tfa.rc || []).findIndex((x) => sameHex(x, h));
+  if (i < 0) return false;
+  rec.tfa.rc.splice(i, 1);
+  return true;
+}
 const LOCK_AFTER = 5, LOCK_FOR = 15 * 60 * 1000;
 
-const clean = (s, n) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, n);
+// Also drops invisible direction and zero-width characters, which can make a name read differently
+// from what it is (a device called "‮kooBcaM" shows as "MacBook").
+const clean = (s, n) => String(s ?? "").replace(/[\u0000-\u001f\u007f\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, "").trim().slice(0, n);
+const MAX_GUESTS_PER_LINK = 5;       // people sending through one QR link at the same time
+const MAX_DEVICES_PER_USER = 40;     // device records one person can have
+const GUEST_TURN_TTL = 3600;         // guests' relay credentials last an hour, not a day
 const send = (ws, obj) => {
   try {
     ws.send(JSON.stringify(obj));
@@ -105,7 +160,7 @@ export class Hub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
-    this.ice = null; // cached TURN credentials
+    this.iceBy = {}; // cached TURN credentials, by how long they last
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -296,7 +351,7 @@ export class Hub extends DurableObject {
     a.admin = !!rec.admin;
     ws.serializeAttachment(a);
     const owner = a.user === (await this.owner());
-    send(ws, { t: "welcome", id: a.id, ice: await this.turn(), user: { username: a.user, name: rec.name, admin: a.admin, owner } });
+    send(ws, { t: "welcome", id: a.id, ice: await this.turn(), user: { username: a.user, name: rec.name, admin: a.admin, owner, tfa: !!(rec.tfa && rec.tfa.on), rc: rec.tfa && rec.tfa.on ? (rec.tfa.rc || []).length : 0 } });
     this.broadcast(a, null);
     await this.deliverInbox(ws, a.id);
   }
@@ -326,7 +381,8 @@ export class Hub extends DurableObject {
       out.push({
         username, name: u.name, admin: !!u.admin, owner: username === owner,
         status: u.s ? "active" : "invited",
-        invite: u.invite && u.invite.exp > Date.now() ? u.invite.code : null,
+        invite: u.invite && u.invite.exp > Date.now() ? { exp: u.invite.exp } : null, // the code itself is never shown again
+        tfa: !!(u.tfa && u.tfa.on),
         locked: Object.values(u.locks || {}).some((l) => l.until > Date.now()),
         devices,
       });
@@ -342,7 +398,8 @@ export class Hub extends DurableObject {
     if (viewer.guest || peer.guest) return !!((viewer.guest && peer.user && viewer.guest.to === peer.id) || (peer.guest && viewer.user && peer.guest.to === viewer.id));
     if (!viewer.user || !peer.user) return false;
     if (viewer.user === peer.user) return true; // my own devices, anywhere
-    if (viewer.nearby && peer.nearby && viewer.net === peer.net) return true;
+    // (Separate accounts on the same network no longer see each other: only your own devices and ones
+    // you've paired with, both ways, are visible.)
     return viewer.watch.includes(peer.id) && peer.watch.includes(viewer.id);
   }
 
@@ -359,6 +416,12 @@ export class Hub extends DurableObject {
       }
     }
     return list;
+  }
+
+  /** Tell every device on an account that two-step sign-in changed (on/off, recovery codes left). */
+  tfaChanged(user, rec) {
+    const on = !!(rec.tfa && rec.tfa.on);
+    for (const s of this.sockets()) if (s.a.user === user) send(s.ws, { t: "account-tfa", tfa: on, rc: on ? (rec.tfa.rc || []).length : 0 });
   }
 
   /** Re-send device lists to everyone on an account (a device was added, removed or renamed). */
@@ -382,18 +445,21 @@ export class Hub extends DurableObject {
     }
   }
 
-  async turn() {
+  /** Relay credentials. ttl: how long they work (signed-in devices: a day; guests: an hour). */
+  async turn(ttl = 86400) {
     const { TURN_KEY_ID, TURN_KEY_API_TOKEN } = this.env;
     const stun = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
     if (!TURN_KEY_ID || !TURN_KEY_API_TOKEN) return stun;
-    if (this.ice && this.ice.exp > Date.now()) return this.ice.list;
+    this.iceBy = this.iceBy || {};
+    const cached = this.iceBy[ttl];
+    if (cached && cached.exp > Date.now()) return cached.list;
     // After a failure, wait a minute before asking Cloudflare again.
     if (this.iceFailAt && Date.now() - this.iceFailAt < 60000) return stun;
     try {
       const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(TURN_KEY_ID.trim())}/credentials/generate-ice-servers`, {
         method: "POST",
         headers: { Authorization: `Bearer ${TURN_KEY_API_TOKEN.trim()}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ ttl: 86400 }),
+        body: JSON.stringify({ ttl }),
       });
       const body = await r.text();
       if (!r.ok) throw new Error(`Cloudflare said ${r.status}${r.status === 401 || r.status === 403 ? " (check the TURN key ID and API token)" : r.status === 404 ? " (TURN key ID not found)" : ""}`);
@@ -404,8 +470,9 @@ export class Hub extends DurableObject {
       if (!list.length) throw new Error("Cloudflare sent no relay addresses");
       this.iceErr = null;
       this.iceFailAt = 0;
-      this.ice = { list: stun.concat(list), exp: Date.now() + 6 * 3600 * 1000 };
-      return this.ice.list;
+      // Hand out cached credentials only while they still have most of their life left.
+      this.iceBy[ttl] = { list: stun.concat(list), exp: Date.now() + Math.min(6 * 3600, ttl / 3) * 1000 };
+      return this.iceBy[ttl].list;
     } catch (e) {
       this.iceErr = String((e && e.message) || e).slice(0, 160);
       this.iceFailAt = Date.now();
@@ -433,6 +500,7 @@ export class Hub extends DurableObject {
     } catch {
       return;
     }
+    if (!m || typeof m !== "object" || Array.isArray(m) || typeof m.t !== "string") return;
 
     if (m.t === "hello") {
       if (a.id) return;
@@ -475,12 +543,18 @@ export class Hub extends DurableObject {
           ws.close(4003, "guest link expired");
           return;
         }
+        // One link, a few people at a time: a leaked link can't bring a crowd.
+        if (this.sockets().filter((s) => s.a.guest && s.a.guest.token === m.guest).length >= MAX_GUESTS_PER_LINK) {
+          send(ws, { t: "guest-expired", reason: "busy" });
+          ws.close(4003, "guest link busy");
+          return;
+        }
         me.guest = { token: m.guest, to: g.to };
         me.kind = "guest";
         me.nearby = false;
         me.watch = [];
         ws.serializeAttachment(me);
-        send(ws, { t: "welcome", id, ice: await this.turn(), guest: { toName: g.toName, to: g.to, exp: g.exp } });
+        send(ws, { t: "welcome", id, ice: await this.turn(GUEST_TURN_TTL), guest: { toName: g.toName, to: g.to, exp: g.exp } });
         this.broadcast(me, null);
         return;
       }
@@ -510,10 +584,10 @@ export class Hub extends DurableObject {
       const code = String(this.env.BEAM_SETUP_CODE || "");
       if (!code || normInvite(m.code) !== normInvite(code)) return send(ws, { t: "login-error", reason: "That setup code isn't right." });
       const username = normUser(m.user), name = clean(m.name, 40);
-      if (!validUser(username)) return send(ws, { t: "login-error", reason: "Usernames are 2–32 letters, numbers, dots, dashes or underscores." });
+      if (!goodNewUser(username)) return send(ws, { t: "login-error", reason: "Usernames are 2–32 letters, numbers, dots, dashes or underscores, starting with a letter or number." });
       if (!name) return send(ws, { t: "login-error", reason: "Enter your name." });
       if (!validPin(m.pin)) return send(ws, { t: "login-error", reason: "PINs are 6–12 digits." });
-      const rec = { name, admin: true, ...(await hashPin(String(m.pin))), created: Date.now() };
+      const rec = { name, admin: true, ...(await hashPin(String(m.pin))), created: Date.now(), home: [a.net] };
       // Hashing takes a moment and lets other messages in: make sure nobody finished setting up meanwhile.
       if (await this.hasUsers()) return send(ws, { t: "login-error", reason: "Beam is already set up. Sign in instead." });
       await this.ctx.storage.put("user:" + username, rec);
@@ -543,18 +617,31 @@ export class Hub extends DurableObject {
       rec.locks = rec.locks || {};
       const nl = rec.locks[a.net] || { n: 0, until: 0 };
       const g = rec.gfail && now - rec.gfail.since < 3600000 ? rec.gfail : { n: 0, since: now };
-      const until = Math.max(nl.until || 0, g.n >= 25 ? g.since + 3600000 : 0);
+      // Networks this person has signed in from before (home, work) aren't blocked by the account-wide
+      // limit, so someone guessing from elsewhere can't lock them out. The per-network limit still applies.
+      const homeNet = Array.isArray(rec.home) && rec.home.includes(a.net);
+      const until = Math.max(nl.until || 0, g.n >= 25 && !homeNet ? g.since + 3600000 : 0);
       if (until > now) {
         const mins = Math.ceil((until - now) / 60000);
         return send(ws, { t: "login-error", reason: `Too many wrong tries. Try again in ${mins} minute${mins === 1 ? "" : "s"}.` });
       }
-      let ok = false;
+      let ok = false, joined = false;
       if (m.invite) {
-        ok = !!rec.invite && rec.invite.exp > Date.now() && normInvite(m.invite) === normInvite(rec.invite.code);
+        ok = await inviteMatches(rec.invite, m.invite);
         if (ok && !validPin(m.pin)) return send(ws, { t: "login-error", reason: "Choose a PIN of 6–12 digits." });
-        if (ok) { Object.assign(rec, await hashPin(String(m.pin))); delete rec.invite; }
+        if (ok) { Object.assign(rec, await hashPin(String(m.pin))); delete rec.invite; joined = true; }
+        else if (rec.invite) {
+          // Each invite allows only a few wrong codes, from anywhere; then it's gone and the owner makes a new one.
+          rec.invite.tries = (rec.invite.tries || 0) + 1;
+          if (rec.invite.tries >= INVITE_TRIES || rec.invite.exp <= Date.now()) delete rec.invite;
+        }
       } else {
         ok = await checkPin(rec, m.pin);
+        // Two-step sign-in: the right PIN also needs a code from the authenticator app (or a recovery code).
+        if (ok && rec.tfa && rec.tfa.on) {
+          if (!m.otp) return send(ws, { t: "login-2fa" }); // not counted as a wrong try: the PIN was right
+          ok = await secondStep(rec, m.otp);
+        }
       }
       if (!ok) {
         nl.n = (nl.n || 0) + 1;
@@ -565,14 +652,30 @@ export class Hub extends DurableObject {
         g.n += 1;
         rec.gfail = g;
         await this.ctx.storage.put(key, rec);
+        if (m.otp && rec.tfa && rec.tfa.on) return send(ws, { t: "login-error", reason: "That code isn't right. Use the newest code in your authenticator app, or a recovery code.", step: "2fa" });
         return wrong();
       }
+      // A cap on devices per person, so one account can't fill the server with device records.
+      if (!this.devs.has(a.id) || this.devs.get(a.id).user !== username) {
+        let mine = 0;
+        for (const d of this.devs.values()) if (d.user === username) mine++;
+        if (mine >= MAX_DEVICES_PER_USER) return send(ws, { t: "login-error", reason: `This account already has ${MAX_DEVICES_PER_USER} devices. Remove some in Manage people, then try again.` });
+      }
       delete rec.locks[a.net];
+      if (rec.tfa && rec.tfa.on) this.tfaChanged(username, rec);
+      rec.home = [a.net, ...(Array.isArray(rec.home) ? rec.home : []).filter((n) => n !== a.net)].slice(0, 8);
       await this.ctx.storage.put(key, rec);
       await this.putDev(a.id, { user: username, name: a.name, kind: a.kind, added: Date.now(), seen: Date.now() });
       a.user = username;
       for (const o of this.sockets())
         if (o.a.user === username && o.a.id !== a.id) send(o.ws, { t: "account-alert", device: a.name, kind: a.kind, at: Date.now() });
+      // Someone used an invite: tell the owner right away, so a leaked invite used by the wrong person
+      // gets noticed (and removed) immediately.
+      if (joined) {
+        const owner = await this.owner();
+        for (const o of this.sockets())
+          if (o.a.user === owner && username !== owner) send(o.ws, { t: "account-joined", user: username, name: rec.name, device: a.name, kind: a.kind, at: Date.now() });
+      }
       return this.signedIn(ws, a, rec);
     }
 
@@ -654,6 +757,51 @@ export class Hub extends DurableObject {
       return this.refreshAccount(a.user);
     }
 
+    if (m.t === "pin-change" || m.t.startsWith("2fa-")) {
+      if (!this.allow("acct:" + a.user, 20, 10 * 60 * 1000)) return send(ws, { t: "account-error", reason: "Too many tries. Wait a few minutes." });
+    }
+    if (m.t === "2fa-begin") {
+      const key = "user:" + a.user;
+      const rec = await this.ctx.storage.get(key);
+      if (!rec) return;
+      if (rec.tfa && rec.tfa.on) return send(ws, { t: "account-error", reason: "Two-step sign-in is already on." });
+      const k = b32enc(crypto.getRandomValues(new Uint8Array(20)));
+      rec.tfa = { on: false, k, exp: Date.now() + 15 * 60 * 1000 };
+      await this.ctx.storage.put(key, rec);
+      const label = encodeURIComponent("Beam:" + a.user);
+      return send(ws, { t: "2fa-setup", secret: k, uri: `otpauth://totp/${label}?secret=${k}&issuer=Beam&algorithm=SHA1&digits=6&period=30` });
+    }
+    if (m.t === "2fa-enable") {
+      const key = "user:" + a.user;
+      const rec = await this.ctx.storage.get(key);
+      if (!rec || !rec.tfa || rec.tfa.on || !(rec.tfa.exp > Date.now())) return send(ws, { t: "account-error", reason: "That setup timed out. Start again." });
+      const st = await totpStep(rec.tfa.k, m.code);
+      if (st < 0) return send(ws, { t: "2fa-error", reason: "That code isn't right. Check the time on your phone and use the newest code." });
+      const codes = recoveryCodes();
+      rec.tfa = { on: true, k: rec.tfa.k, last: st, rc: await Promise.all(codes.map((c) => sha("rec|" + normInvite(c)))), since: Date.now() };
+      await this.ctx.storage.put(key, rec);
+      send(ws, { t: "2fa-on", recovery: codes });
+      return this.tfaChanged(a.user, rec);
+    }
+    if (m.t === "2fa-off" || m.t === "2fa-new-codes") {
+      const key = "user:" + a.user;
+      const rec = await this.ctx.storage.get(key);
+      if (!rec || !rec.tfa || !rec.tfa.on) return;
+      if (!(await checkPin(rec, m.pin))) return send(ws, { t: "2fa-error", reason: "Your PIN isn't right." });
+      if (!(await secondStep(rec, m.code))) return send(ws, { t: "2fa-error", reason: "That code isn't right." });
+      if (m.t === "2fa-off") {
+        delete rec.tfa;
+        await this.ctx.storage.put(key, rec);
+        send(ws, { t: "2fa-off" });
+      } else {
+        const codes = recoveryCodes();
+        rec.tfa.rc = await Promise.all(codes.map((c) => sha("rec|" + normInvite(c))));
+        await this.ctx.storage.put(key, rec);
+        send(ws, { t: "2fa-on", recovery: codes, renewed: true });
+      }
+      return this.tfaChanged(a.user, rec);
+    }
+
     if (m.t === "pin-change") {
       const key = "user:" + a.user;
       const rec = await this.ctx.storage.get(key);
@@ -669,7 +817,7 @@ export class Hub extends DurableObject {
     // per person. Everyone sees the total and their own share; the owner and admins also see who used what.
     if (m.t === "relay-use") {
       const bytes = Math.floor(Number(m.bytes));
-      if (!(bytes > 0) || bytes > 256 * 2 ** 30 || !this.allow("relay:" + a.id, 120, 3600 * 1000)) return;
+      if (!(bytes > 0) || bytes > 8 * 2 ** 30 || !this.allow("relay:" + a.id, 120, 3600 * 1000)) return;
       const key = "relayuse:" + new Date().toISOString().slice(0, 7);
       const r = (await this.ctx.storage.get(key)) || { total: 0, users: {} };
       r.total += bytes;
@@ -709,21 +857,25 @@ export class Hub extends DurableObject {
         return send(ws, { t: "account-error", reason: "The owner's account can't be removed or changed." });
       if (m.t === "admin-add") {
         const name = clean(m.name, 40);
-        if (!validUser(username)) return send(ws, { t: "account-error", reason: "Usernames are 2–32 letters, numbers, dots, dashes or underscores." });
+        if (!goodNewUser(username)) return send(ws, { t: "account-error", reason: "Usernames are 2–32 letters, numbers, dots, dashes or underscores, starting with a letter or number." });
         if (!name) return send(ws, { t: "account-error", reason: "Enter their name." });
         if (await this.ctx.storage.get(key)) return send(ws, { t: "account-error", reason: "That username is taken." });
-        const code = inviteCode();
-        await this.ctx.storage.put(key, { name, admin: false, invite: { code, exp: Date.now() + INVITE_TTL }, created: Date.now() });
-        send(ws, { t: "admin-invite", user: username, name, code });
+        const { code, inv } = await newInvite();
+        await this.ctx.storage.put(key, { name, admin: false, invite: inv, created: Date.now() });
+        send(ws, { t: "admin-invite", user: username, name, code, exp: inv.exp });
       } else if (m.t === "admin-reset") {
         const rec = await this.ctx.storage.get(key);
         if (!rec) return;
-        const code = inviteCode();
-        rec.invite = { code, exp: Date.now() + INVITE_TTL };
+        const { code, inv } = await newInvite();
+        rec.invite = inv;
         rec.locks = {};
         delete rec.gfail;
+        // A reset is how someone who lost their phone gets back in, so it also turns off two-step sign-in.
+        // (Only the owner can reset, and the new code only works once, for a day.)
+        const hadTfa = !!(rec.tfa && rec.tfa.on);
+        delete rec.tfa;
         await this.ctx.storage.put(key, rec);
-        send(ws, { t: "admin-invite", user: username, name: rec.name, code, reset: true });
+        send(ws, { t: "admin-invite", user: username, name: rec.name, code, exp: inv.exp, reset: true, hadTfa });
       } else if (m.t === "admin-remove") {
         if (username === a.user) return send(ws, { t: "account-error", reason: "You can't remove yourself." });
         await this.ctx.storage.delete(key);
@@ -754,11 +906,11 @@ export class Hub extends DurableObject {
     if (m.t === "ping") {
       const { TURN_KEY_ID, TURN_KEY_API_TOKEN } = this.env;
       const relay = !!(TURN_KEY_ID && TURN_KEY_API_TOKEN);
-      const ice = relay ? await this.turn() : null;
+      const ice = relay ? await this.turn(a.guest ? GUEST_TURN_TTL : 86400) : null;
       return send(ws, { t: "pong", n: clean(m.n, 40), relay, relayError: relay ? this.iceErr || null : null, ice });
     }
     // Fresh relay credentials (they expire, and some devices stay connected for days).
-    if (m.t === "ice") return send(ws, { t: "ice", ice: await this.turn() });
+    if (m.t === "ice") return send(ws, { t: "ice", ice: await this.turn(a.guest ? GUEST_TURN_TTL : 86400) });
 
     if (m.t === "update") {
       const before = { ...a };
@@ -773,9 +925,23 @@ export class Hub extends DurableObject {
 
     if (m.t === "signal") {
       const to = String(m.to || "");
+      const k = m.data && m.data.k;
+      // Flood guard: plenty for real use (a send to several devices is a handful of offers), but a device
+      // can't bury another in prompts or make the server do thousands of writes.
+      // And at most ~16 MB of messages a minute (a huge transfer's file list is well under 1 MB), so the
+      // server can't be used as a data pipe: files go device to device, not through here.
+      this.sigBytes = this.sigBytes || new Map();
+      const now = Date.now(), sb = this.sigBytes.get(a.id);
+      const used = sb && now - sb.since < 60000 ? sb : { n: 0, since: now };
+      used.n += raw.length;
+      this.sigBytes.set(a.id, used);
+      if (this.sigBytes.size > 5000) this.sigBytes.clear();
+      if (used.n > 16 * 1024 * 1024 || !this.allow("sig:" + a.id, 600, 60000) || (k === "offer" && !this.allow("offer:" + a.id, 60, 60000))) {
+        send(ws, { t: "error", code: "busy", to, ref: m.data && m.data.tid });
+        return;
+      }
       const target = this.sockets().find((s) => s.a.id === to);
       // Only relay between devices that can see each other, plus pairing replies.
-      const k = m.data && m.data.k;
       const pairing = (k === "pair-ok" || k === "pair-no") && a.pairWith === to;
       // A transfer already under way may continue after one side changes network (and so
       // stops being "nearby"); new offers still need the devices to see each other.
@@ -789,7 +955,16 @@ export class Hub extends DurableObject {
         send(ws, { t: "error", code: "offline", to, ref: m.data && m.data.tid });
         return;
       }
-      if (k === "offer" || k === "resume" || k === "answer") { await this.ctx.storage.put(talkKey, Date.now() + TALK_TTL); await this.sweepSoon(); }
+      if (k === "offer" || k === "resume" || k === "answer") {
+        // Only write when the stored time is getting old, not on every message.
+        this.talked = this.talked || new Map();
+        if (!(this.talked.get(talkKey) > Date.now() + TALK_TTL / 2)) {
+          this.talked.set(talkKey, Date.now() + TALK_TTL);
+          if (this.talked.size > 5000) this.talked.clear();
+          await this.ctx.storage.put(talkKey, Date.now() + TALK_TTL);
+          await this.sweepSoon();
+        }
+      }
       send(target.ws, { t: "signal", from: a.id, data: m.data });
       return;
     }

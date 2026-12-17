@@ -230,7 +230,7 @@ final class Beam {
       case "challenge": {
         JSONObject hello = new JSONObject()
             .put("t", "hello").put("pub", me.pub).put("sig", me.sign("beam-hello:" + m.getString("nonce")))
-            .put("name", prefs.name).put("kind", "android").put("nearby", prefs.nearby).put("watch", new JSONArray(prefs.watch()))
+            .put("name", prefs.name).put("kind", "android").put("nearby", false).put("watch", new JSONArray(prefs.watch()))
             .put("caps", new JSONArray().put("offline").put("inbox"));
         wsSend(hello);
         break;
@@ -249,6 +249,7 @@ final class Beam {
           break;
         }
         boolean wasLoggedOut = needLogin;
+        pendUser = null; pendPin = null;
         account = m.optJSONObject("user");
         needLogin = false;
         if (wasLoggedOut) { nearby.refresh(); event("login", null); event("toast", "Signed in as " + (account != null ? account.optString("name") : "")); }
@@ -317,6 +318,17 @@ final class Beam {
         loginError = m.optString("reason");
         event("login", null);
         break;
+      case "login-2fa":
+        // Right PIN; this account also wants a code from the authenticator app.
+        event("login-2fa", null);
+        break;
+      case "account-joined":
+        // Someone used an invite (sent to the owner): if it wasn't them, remove them in Manage people.
+        notify.joinedAlert(trim(m.optString("name", m.optString("user"))), trim(m.optString("device", "a device")));
+        break;
+      case "account-tfa":
+        if (account != null) try { account.put("tfa", m.optBoolean("tfa")).put("rc", m.optInt("rc")); } catch (Exception ignored) {}
+        break;
       case "signed-out":
         account = null;
         event("toast", m.optString("reason", "Signed out"));
@@ -370,13 +382,21 @@ final class Beam {
         String pub = d.optString("pub"), sdp = d.optString("sdp");
         if (!trusted(from, pub)) return;
         if (!Crypto.verify(pub, d.optString("sig"), "beam-resume|" + t.tid + "|" + me.id + "|" + sdp)) return;
-        if (Transfer.DONE.equals(t.state)) { signal(from, new JSONObject().put("k", "complete").put("tid", t.tid)); return; }
+        if (Transfer.DONE.equals(t.state)) {
+          signal(from, new JSONObject().put("k", "complete").put("tid", t.tid).put("pub", me.pub).put("sig", me.sign("beam-complete|" + t.tid + "|" + from)));
+          return;
+        }
         t.onResume(sdp, d.optInt("gen", 0));
         break;
       }
-      case "complete":
-        if (t != null && !t.incoming && t.peerId.equals(from)) t.finish();
+      case "complete": {
+        if (t == null || t.incoming || !t.peerId.equals(from)) return;
+        // Only the receiving device can say it has everything (older versions didn't sign this).
+        String sig = d.optString("sig", null), pub = d.optString("pub");
+        boolean signed = sig != null && trusted(from, pub) && Crypto.verify(pub, sig, "beam-complete|" + t.tid + "|" + me.id);
+        if (signed || (sig == null && !prefs.isSigner(from))) t.finish();
         break;
+      }
       case "decline":
       case "cancel":
         if (t != null && t.peerId.equals(from)) {
@@ -421,6 +441,33 @@ final class Beam {
     return p == null || p.pub.equals(pub);
   }
 
+  private static final JSONObject LEGACY = new JSONObject();
+
+  /**
+   * The signed details of an offer. null: tampered with. LEGACY: an older Beam that doesn't sign them
+   * (allowed until that device has been seen signing; then unsigned offers from it are refused).
+   */
+  private JSONObject signedMeta(String from, JSONObject d, String pub, String tid, String sdp) {
+    String meta = d.optString("meta", null), sig2 = d.optString("sig2", null);
+    if (meta != null && sig2 != null && meta.length() < 600000) {
+      byte[] mb = meta.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      if (!Crypto.verify(pub, sig2, "beam-offer2|" + tid + "|" + me.id + "|" + sdp + "|" + Crypto.hex(Crypto.sha256(mb)))) return null;
+      try {
+        JSONObject m = new JSONObject(meta);
+        if (m.has("fz")) {
+          String z = d.optString("filesZ", null);
+          if (z == null || !Crypto.hex(Crypto.sha256(z.getBytes(java.nio.charset.StandardCharsets.UTF_8))).equals(m.optString("fz"))) return null;
+          m.put("filesZ", z);
+        }
+        prefs.markSigner(from);
+        return m;
+      } catch (Exception e) {
+        return null;
+      }
+    }
+    return prefs.isSigner(from) ? null : LEGACY;
+  }
+
   private void onOffer(String from, JSONObject d) throws Exception {
     String tid = d.optString("tid");
     if (tid.isEmpty()) return;
@@ -435,7 +482,11 @@ final class Beam {
       else if (known.active()) known.onResume(sdp, d.optInt("gen", 0));
       return;
     }
-    JSONArray files = Transfer.unpackFiles(d);
+    // Use only the signed details (file list, sender name) when there are any.
+    JSONObject sd = signedMeta(from, d, pub, tid, sdp);
+    if (sd == null) return; // tampered with
+    if (sd == LEGACY) sd = d; // an older Beam that doesn't sign them yet
+    JSONArray files = Transfer.unpackFiles(sd);
     if (files == null || files.length() == 0) return;
     List<Transfer.Item> items = new ArrayList<>();
     for (int i = 0; i < Math.min(files.length(), Transfer.MAX_ITEMS); i++) {
@@ -444,8 +495,8 @@ final class Beam {
       items.get(items.size() - 1).path = Transfer.cleanPath(f.optString("path"));
     }
     Prefs.Paired pp = prefs.paired.get(from);
-    String name = pp != null ? pp.name : trim(d.optString("name", "Device"));
-    Transfer t = new Transfer(this, tid, true, from, name, d.optString("kind", "web"), pp != null, items);
+    String name = pp != null ? pp.name : trim(sd.optString("name", "Device"));
+    Transfer t = new Transfer(this, tid, true, from, name, sd.optString("kind", "web"), pp != null, items);
     t.offerSdp = sdp;
     t.gen = d.optInt("gen", 0);
     incoming(t);
@@ -622,7 +673,7 @@ final class Beam {
 
   void updateServer() {
     try {
-      wsSend(new JSONObject().put("t", "update").put("name", prefs.name).put("nearby", prefs.nearby).put("watch", new JSONArray(prefs.watch())));
+      wsSend(new JSONObject().put("t", "update").put("name", prefs.name).put("nearby", false).put("watch", new JSONArray(prefs.watch())));
     } catch (Exception ignored) {}
     notify.refreshStatus(this);
     if (running) nearby.refresh();
@@ -637,8 +688,16 @@ final class Beam {
   }
 
   // ---------- account ----------
+  // Kept in memory only between the PIN step and the two-step code step, then cleared.
+  String pendUser, pendPin;
   void login(String user, String pin) {
+    pendUser = user; pendPin = pin;
     try { wsSend(new JSONObject().put("t", "login").put("user", user).put("pin", pin)); } catch (Exception ignored) {}
+  }
+  /** Second step of sign-in: a code from the authenticator app, or a recovery code. */
+  void loginCode(String otp) {
+    if (pendUser == null || pendPin == null) return;
+    try { wsSend(new JSONObject().put("t", "login").put("user", pendUser).put("pin", pendPin).put("otp", otp)); } catch (Exception ignored) {}
   }
 
   void join(String user, String invite, String pin) {

@@ -35,6 +35,9 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }
+/* Phones: the page is exactly the part of the screen you can see, between the browser's top and bottom
+   bars (100% can include the space behind them, which hid the bottom of the page). */
+body { height: 100dvh; }
 body {
   background: var(--night);
   color: var(--paper);
@@ -125,6 +128,7 @@ main { flex: 1; display: flex; flex-direction: column; align-items: center; over
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
 .peer .tag { font-size: 12px; color: var(--dim); }
 .peer .tag.paired { color: var(--signal); }
+.peer .tag.warn { color: #ffb86b; font-weight: 600; } /* a stranger's device named like one of mine */
 
 /* ---------- transfers ---------- */
 .transfers { width: min(560px, calc(100% - 32px)); flex: none; background: var(--raised); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
@@ -168,10 +172,13 @@ button.btn:active:not(:disabled), a.btn:active { transform: scale(.97); transiti
 /* ---------- sheets ---------- */
 .sheet { position: fixed; inset: 0; background: rgba(6, 10, 20, .62); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); display: flex; align-items: flex-end; justify-content: center; z-index: 10; animation: fade .22s ease-out; }
 @keyframes fade { from { opacity: 0; } }
-.sheet .card { width: min(440px, 100%); max-height: 90vh; overflow: auto; background: var(--raised); border: 1px solid var(--line); border-bottom: 0; border-radius: 20px 20px 0 0; padding: 22px 20px calc(20px + env(safe-area-inset-bottom)); animation: up .2s ease-out; }
+/* Pop-ups fill exactly the visible part of the screen, so their top and bottom never hide behind the
+   browser's bars. */
+.sheet { bottom: auto; height: 100%; height: 100dvh; }
+.sheet .card { width: min(440px, 100%); max-height: 90vh; max-height: 90dvh; overflow: auto; background: var(--raised); border: 1px solid var(--line); border-bottom: 0; border-radius: 20px 20px 0 0; padding: 22px 20px calc(20px + env(safe-area-inset-bottom)); animation: up .2s ease-out; }
 @media (hover: hover) and (pointer: fine), (min-width: 640px) {
   .sheet { align-items: center; padding: 16px; }
-  .sheet .card { border-bottom: 1px solid var(--line); border-radius: 18px; max-height: calc(100vh - 32px); box-shadow: 0 24px 60px rgba(3, 6, 14, .5); }
+  .sheet .card { border-bottom: 1px solid var(--line); border-radius: 18px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); box-shadow: 0 24px 60px rgba(3, 6, 14, .5); }
 }
 @keyframes up { from { transform: translateY(18px); opacity: 0; } }
 /* Closing: a copy of the sheet (see closeSheet) sinks and fades while the real one is already gone. */
@@ -451,7 +458,7 @@ html.away *, html.away *::before, html.away *::after { animation-play-state: pau
    screens, a full-height sheet on phones), and Done always sits at the bottom. */
 @media (hover: hover) and (pointer: fine), (min-width: 640px) {
   .sheet.settings-open { align-items: flex-start; padding-top: max(16px, 6vh); }
-  .sheet .card.settings { max-height: calc(100vh - max(16px, 6vh) - 16px); }
+  .sheet .card.settings { max-height: calc(100vh - max(16px, 6vh) - 16px); max-height: calc(100dvh - max(16px, 6dvh) - 16px); }
 }
 @media not all and (hover: hover) and (pointer: fine) {
   @media (max-width: 639px) {
@@ -568,3 +575,18 @@ button.set-who:focus-visible { outline: 2px solid var(--signal); outline-offset:
 .tx .eta { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; margin-top: 1px; min-height: 0; }
 .tx .eta:empty { display: none; }
 .relay-use small { font-variant-numeric: tabular-nums; }
+
+/* ---------- phones ----------
+   iPhone Safari zooms the whole page in when you tap a text box whose text is smaller than 16px, and
+   leaves it zoomed, so the page no longer fits the screen. On touch screens, text boxes use 16px.
+   (Heights above use dvh, the height that's actually visible: Safari's vh counts the space under its
+   toolbar, which pushed the bottom buttons of pop-ups out of reach.) */
+@media (pointer: coarse) {
+  input, textarea, select { font-size: 16px !important; }
+}
+
+/* Two-step sign-in */
+.rc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.rc-grid code { display: block; text-align: center; padding: 9px 6px; background: var(--night); border: 1px dashed #3a4a6b; border-radius: 9px; font: 600 14.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .06em; -webkit-user-select: text; user-select: text; }
+.code.tfa-key { font-size: 16px; letter-spacing: .06em; padding: 12px 8px; word-spacing: .2em; overflow-wrap: normal; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.sheet .alert.tfa-err { margin: 12px 0 0; padding: 10px 12px; background: rgba(255, 123, 123, .09); border: 1px solid rgba(255, 123, 123, .35); border-radius: 10px; color: #ffb9b9; font-size: 13.5px; }

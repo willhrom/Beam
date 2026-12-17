@@ -48,7 +48,14 @@ function leave(el, frames, ms = 200) {
 }
 const fmtSize = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const cleanName = (n) => String(n || "file").replace(/[\/\\:\u0000-\u001f]/g, "_").replace(/^\.+/, "").slice(0, 180) || "file";
+// A received file's name, made safe: no folders, no characters Windows can't use, no invisible
+// direction/zero-width characters (which can disguise "evil.exe" as "evil-exe.png"), and not a Windows
+// device name like CON or NUL.
+const cleanName = (n) => {
+  let s = String(n || "file").replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, "").replace(/[\/\\:*?"<>|\u0000-\u001f\u007f]/g, "_").replace(/^[.\s]+/, "").replace(/[.\s]+$/, "").slice(0, 180);
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(s)) s = "_" + s;
+  return s || "file";
+};
 // A folder path inside a transfer, like "Trip/Day 1": each part cleaned, nothing that climbs out.
 const cleanPath = (p) => String(p || "").split(/[\/\\]+/).filter((x) => x && x !== "." && x !== "..").map((x) => cleanName(x)).slice(0, 20).join("/");
 // The relative path a browser gives a file picked or dropped as part of a folder.
@@ -189,7 +196,6 @@ const GUEST = new URLSearchParams(location.search).get("g") || null;
 if (GUEST) document.documentElement.classList.add("guest-mode");
 const S = {
   name: store.get("name", defaultName(kind)),
-  nearby: store.get("nearby", true),
   autoAccept: store.get("autoAccept", true),
   convert: store.get("convert", true),
   openLinks: store.get("openLinks", true),
@@ -274,7 +280,7 @@ async function onServer(m) {
         S.serverVersion = m.v;
       }
       if (GUEST) { wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: store.get("guestName", "") || "Guest", kind, guest: GUEST }); break; }
-      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, nearby: S.nearby, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
+      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
       break;
     case "welcome":
       if (m.id !== Id.id) console.warn("server id mismatch");
@@ -301,13 +307,14 @@ async function onServer(m) {
         S.needSetup = !!m.setup;
         render();
         // Keep whatever is already typed if the same screen is showing (e.g. after a reconnect).
-        const want = S.needSetup ? "setup" : S.signInMode && S.signInMode !== "setup" ? S.signInMode : "signin";
+        const want = S.needSetup ? "setup" : S.signInMode === "code" && !S.pendingLogin ? "signin" : S.signInMode && S.signInMode !== "setup" ? S.signInMode : "signin";
         if (!S.authOpen || want !== S.signInMode) showSignIn(want);
         else authBusy(false);
         break;
       }
       S.user = m.user || null;
       S.signInMode = "signin";
+      if (S.joinPrefill) { S.joinPrefill = null; toast("This device is already signed in. Open the invite link on the new person's device."); }
       if (S.authOpen) { hideSignIn(); toast("Signed in as " + (S.user ? S.user.name : "")); }
       S.online = true;
       backoff = 1000;
@@ -356,6 +363,10 @@ async function onServer(m) {
         if (t.state === "reconnecting") dropped(t, t.gen); // keep trying until the resume window runs out
         else if (!["paused", "done", "failed"].includes(t.state)) fail(t, "Device went offline");
       }
+      if (m.code === "busy" && m.ref && S.tx.has(m.ref)) {
+        const t = S.tx.get(m.ref);
+        if (!["paused", "done", "failed"].includes(t.state)) fail(t, "Too many sends at once. Wait a minute and try again");
+      }
       break;
     case "pair-code":
       if (S.pairing && S.pairing.mode === "show") { S.pairing.code = m.code; showPairShow(); }
@@ -371,6 +382,44 @@ async function onServer(m) {
     case "login-error":
       if (S.authOpen) authError(m.reason);
       break;
+    case "login-2fa":
+      // Right PIN; this account also wants a code from the authenticator app.
+      if (S.authOpen && S.pendingLogin) showSignIn("code");
+      break;
+    case "account-tfa":
+      if (S.user) { S.user.tfa = !!m.tfa; S.user.rc = m.rc || 0; }
+      if (S.tfaOpen && !S.tfaStep) showTfa();
+      break;
+    case "2fa-setup":
+      if (S.tfaOpen) showTfa({ setup: m });
+      break;
+    case "2fa-on":
+      if (S.user) S.user.tfa = true;
+      if (S.tfaOpen) showTfa({ codes: m.recovery, renewed: m.renewed });
+      break;
+    case "2fa-off":
+      if (S.user) { S.user.tfa = false; S.user.rc = 0; }
+      if (S.tfaOpen) showTfa();
+      toast("Two-step sign-in is off");
+      break;
+    case "2fa-error":
+      if (S.tfaOpen && $("#tfaErr")) { $("#tfaErr").textContent = m.reason; $("#tfaErr").hidden = false; const b = $("#tfaGo"); if (b) b.disabled = false; }
+      else toast(m.reason);
+      break;
+    case "account-joined": {
+      // Someone just used an invite. If it wasn't who it was meant for, the owner can remove them on the spot.
+      const who = String(m.name || m.user || "Someone").slice(0, 40), dev = String(m.device || "a device").slice(0, 40);
+      notify("account-joined", `${who} joined Beam`, `${who} used their invite on "${dev}". If that wasn't them, remove them in Settings › Account › Manage people.`, false);
+      if (S.adminOpen) { wsSend({ t: "admin-list" }); break; }
+      if (!$("#sheet").hidden) { toast(`${who} joined Beam on "${dev}"`); break; }
+      openSheet(`<h2>${esc(who)} joined Beam</h2>
+        <p>${esc(who)} (<b>${esc(m.user)}</b>) just used their invite on <b>${esc(dev)}</b>.</p>
+        <p class="hint">If that wasn't them, the invite got out. Remove them now, then send a new invite privately.</p>
+        <div class="actions"><button class="btn danger" id="jrm">Wasn't them: remove</button><button class="btn primary" id="jok">That's them</button></div>`);
+      $("#jok").onclick = closeSheet;
+      $("#jrm").onclick = () => { wsSend({ t: "admin-remove", user: m.user }); closeSheet(); toast(`Removed ${who}`); };
+      break;
+    }
     case "guest-expired":
       S.guestGone = true;
       guestGone("This link has expired");
@@ -411,7 +460,7 @@ function reloadWhenIdle() {
   if (busy) return setTimeout(reloadWhenIdle, 5000);
   location.reload();
 }
-function updateServer() { wsSend({ t: "update", name: S.name, nearby: S.nearby, watch: Object.keys(S.paired) }); }
+function updateServer() { wsSend({ t: "update", name: S.name, nearby: false, watch: Object.keys(S.paired) }); }
 
 // ---------- signaling between devices ----------
 const RESUME_WINDOW = 2 * 3600 * 1000; // how long a dropped transfer waits to pick back up (laptop asleep, out of range…)
@@ -431,7 +480,10 @@ async function onSignal(from, d) {
     return;
   }
   if (d.k === "complete") {
-    if (t && t.dir === "out" && t.peer.id === from) finish(t);
+    if (!t || t.dir !== "out" || t.peer.id !== from) return;
+    // Only the receiving device can say it has everything (older versions didn't sign this).
+    const signed = typeof d.sig === "string" && (await trustedKey(from, d.pub)) && (await verifySig(d.pub, d.sig, `beam-complete|${t.tid}|${Id.id}`));
+    if (signed || (!d.sig && !signsOffers(from))) finish(t);
     return;
   }
   if (d.k === "decline" || d.k === "cancel") {
@@ -540,7 +592,16 @@ async function connectOut(t, mode) {
   if (!live()) return;
   const sdp = pc.localDescription.sdp;
   const data = { k: mode, tid: t.tid, gen, sdp, sig: await Id.sign(`beam-${mode}|${t.tid}|${t.peer.id}|${sdp}`), pub: Id.pub };
-  if (mode === "offer") Object.assign(data, { name: S.name, kind }, await packFiles(t.items), t.sync ? { sync: t.sync } : {});
+  if (mode === "offer") {
+    // The file list, names and sizes, sender name and synced-folder label are signed too (sig2 over
+    // "meta"), so nobody in between, not even the server, can relabel a transfer. The plain copies stay
+    // for older Beam versions that don't read meta yet.
+    const packed = await packFiles(t.items);
+    const meta = JSON.stringify({ name: S.name, kind, ...(packed.files ? { files: packed.files } : { fz: hex(await sha256(enc.encode(packed.filesZ))), count: packed.count }), ...(t.sync ? { sync: t.sync } : {}) });
+    Object.assign(data, { name: S.name, kind }, packed, t.sync ? { sync: t.sync } : {}, {
+      meta, sig2: await Id.sign(`beam-offer2|${t.tid}|${t.peer.id}|${sdp}|${hex(await sha256(enc.encode(meta)))}`),
+    });
+  }
   if (t.state === "preparing") t.state = "waiting";
   renderTx(t);
   wsSend({ t: "signal", to: t.peer.id, data });
@@ -652,24 +713,52 @@ async function unpackFiles(d) {
 }
 
 // ---------- receiving ----------
+// The signed details of an offer (file list, sender name, synced folder). null: tampered with, drop it.
+// undefined: an older Beam that doesn't sign them yet (allowed, until that device is seen signing).
+async function signedMeta(from, d) {
+  if (typeof d.meta === "string" && typeof d.sig2 === "string" && d.meta.length < 600000) {
+    if (!(await verifySig(d.pub, d.sig2, `beam-offer2|${d.tid}|${Id.id}|${d.sdp}|${hex(await sha256(enc.encode(d.meta)))}`))) return null;
+    let meta;
+    try { meta = JSON.parse(d.meta); } catch { return null; }
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
+    if (meta.fz) {
+      // A big list travels compressed next to meta; meta carries its fingerprint.
+      if (typeof d.filesZ !== "string" || hex(await sha256(enc.encode(d.filesZ))) !== meta.fz) return null;
+      meta.filesZ = d.filesZ;
+    }
+    signsOffers(from, true);
+    return meta;
+  }
+  return signsOffers(from) ? null : undefined; // this device signs its offers: an unsigned one was tampered with
+}
+// Devices seen signing their offers' details: from then on, unsigned offers from them are refused.
+function signsOffers(id, yes) {
+  const all = store.get("signers", {});
+  if (yes && !all[id]) { all[id] = 1; store.set("signers", all); }
+  return !!all[id];
+}
+
 async function onOffer(from, d) {
   if (S.tx.has(d.tid)) return;
   if (!(await trustedKey(from, d.pub))) return;
   if (!(await verifySig(d.pub, d.sig, `beam-offer|${d.tid}|${Id.id}|${d.sdp}`))) return;
-  const items = (await unpackFiles(d)).slice(0, MAX_ITEMS).map((f) => ({
+  const meta = await signedMeta(from, d);
+  if (meta === null) return;
+  const sd = meta || d; // signed details if there are any; otherwise (older Beam) the plain ones
+  const items = (await unpackFiles(sd)).slice(0, MAX_ITEMS).map((f) => ({
     name: cleanName(f.name), size: Math.max(0, Number(f.size) || 0), type: String(f.type || "application/octet-stream").slice(0, 100), text: !!f.text,
     path: cleanPath(f.path) || undefined, mtime: Number(f.mtime) > 0 ? Number(f.mtime) : undefined, ctime: Number(f.ctime) > 0 ? Number(f.ctime) : undefined,
   }));
   if (!items.length) return;
   const paired = !!S.paired[from];
-  const peerName = paired ? S.paired[from].name : String(d.name || "Device").slice(0, 40);
+  const peerName = paired ? S.paired[from].name : String(sd.name || "Device").slice(0, 40);
   const t = {
-    tid: d.tid, dir: "in", peer: { id: from, name: peerName, kind: d.kind, paired }, items, total: items.reduce((a, b) => a + b.size, 0),
+    tid: d.tid, dir: "in", peer: { id: from, name: peerName, kind: String(sd.kind || "").slice(0, 20), paired }, items, total: items.reduce((a, b) => a + b.size, 0),
     done: 0, state: "asking", sdp: d.sdp, gen: d.gen | 0, received: [], cur: -1, curDone: true, got: 0, q: Promise.resolve(),
   };
   // A synced folder on this computer, paired with the sender: always accept, save into that folder.
-  if (d.sync) {
-    const sync = native && (S.syncs || []).find((x) => x.id === String(d.sync) && x.peer === from);
+  if (sd.sync) {
+    const sync = native && (S.syncs || []).find((x) => x.id === String(sd.sync) && x.peer === from);
     // Not (or no longer) synced here: say no, so it never lands in Downloads by surprise.
     if (!sync) return wsSend({ t: "signal", to: from, data: { k: "decline", tid: d.tid } });
     t.sync = sync.id; S.tx.set(t.tid, t); return accept(t, false);
@@ -806,7 +895,7 @@ async function onResume(from, d) {
   if (!t || t.dir !== "in" || t.peer.id !== from) return;
   if (!(await trustedKey(from, d.pub))) return;
   if (!(await verifySig(d.pub, d.sig, `beam-resume|${d.tid}|${Id.id}|${d.sdp}`))) return;
-  if (t.state === "done") return wsSend({ t: "signal", to: from, data: { k: "complete", tid: t.tid } });
+  if (t.state === "done") return wsSend({ t: "signal", to: from, data: { k: "complete", tid: t.tid, pub: Id.pub, sig: await Id.sign(`beam-complete|${t.tid}|${from}`) } });
   if (!["paused", "receiving", "connecting", "reconnecting"].includes(t.state)) return;
   // After a restart: open the half-received file again and continue at its end.
   if (t.needReopen && !(await reopenWriter(t))) return fail(t, "Couldn't continue the half-received file");
@@ -833,7 +922,10 @@ function makeWriter(t, it, index, opts = {}) {
     return {
       write: (b) => parts.push(b),
       close: async () => {
-        const blob = new Blob(parts, { type: it.type });
+        // The type comes from the sender: anything a browser could run as a page (HTML, SVG, XML…) is kept as
+        // plain data, so a received file can only ever be downloaded, never shown inside Beam.
+        const risky = /html|svg|xml|javascript|ecmascript|xsl/i.test(it.type || "") || /\.(html?|xht(ml)?|svgz?|xml|xsl)$/i.test(it.name || "");
+        const blob = new Blob(parts, { type: risky ? "application/octet-stream" : it.type });
         parts = [];
         if (it.text) t.received.push({ text: await blob.text() });
         else t.received.push({ name: it.name, path: it.path, url: URL.createObjectURL(blob), size: it.size });
@@ -1278,7 +1370,7 @@ function dropPickDevice() {
   const devs = byFavorite(S.peers).concat(S.offline || []);
   settingsPage("Send new files to…", `
     <p>Pick the device. Next, choose the folder on this ${nativeKind === "windows" ? "PC" : "Mac"} to watch.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${iconFor(p.kind)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Nearby"}</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${iconFor(p.kind)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No devices yet</b><small>Open Beam on the device you want files sent to, then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; dropFoldersSheet(); };
@@ -1885,13 +1977,17 @@ function render() {
   const fresh = [];
   for (const el of [...box.children]) if (!el._leaving && !ids.has(el.dataset.id)) leave(el, [{ opacity: 1 }, { opacity: 0, transform: "scale(.6) translateY(10px)" }], 240);
   const ordered = byFavorite(S.peers).concat(byFavorite(S.offline || []));
+  // Names of my own devices, to catch a stranger's device using one of them ("Will's MacBook").
+  const looks = (n) => String(n || "").normalize("NFKC").toLowerCase().replace(/[\s'’`._-]+/g, "");
+  const myNames = new Set(ordered.filter((p) => (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) || p.mine).map((p) => looks(p.name)));
   for (const p of ordered) {
     let el = box.querySelector(`[data-id="${p.id}"]`);
     const paired = (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) || p.mine;
     const fav = isFav(p.id);
     const off = !!p.offline;
+    const lookalike = !paired && myNames.has(looks(p.name));
     const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind)}${RING}</div>
-      <div class="name">${esc(p.name)}</div><div class="tag ${off ? "" : paired ? "paired" : ""}">${off ? "Offline" : paired ? "My device" : "Nearby"}</div>`;
+      <div class="name">${esc(p.name)}</div><div class="tag ${off ? "" : paired ? "paired" : lookalike ? "warn" : ""}">${off ? "Offline" : paired ? "My device" : lookalike ? "Not your device" : p.kind === "guest" ? "Guest" : "Paired"}</div>`;
     if (!el) {
       el = document.createElement("button");
       el.className = "peer";
@@ -1932,7 +2028,7 @@ function render() {
     : "Connecting to Beam…";
   $("#me").innerHTML = S.guest ? `<b>${esc(store.get("guestName", "") || "Guest")}</b><span>Tap ${esc(S.guest.toName)} to send them files</span>`
     : S.pending ? `<b>Choose a device to send ${esc(pendingLabel())}</b><a href="#" id="pcx">Cancel</a>`
-    : `<b>${esc(S.name)}</b><span>${S.nearby ? "Visible to everyone nearby" : "Visible to your devices only"}</span>${S.peers.length > 1 ? `<a href="#" id="many">Send to several devices</a>` : ""}`;
+    : `<b>${esc(S.name)}</b><span>Visible to your devices</span>${S.peers.length > 1 ? `<a href="#" id="many">Send to several devices</a>` : ""}`;
   const many = $("#many");
   if (many) many.onclick = (e) => { e.preventDefault(); chooseWhatMany(); };
   const pcx = $("#pcx");
@@ -1958,7 +2054,7 @@ function pendingLabel() {
 function showRecipients(files, text, title) {
   S.pending = { files, text: text || null };
   render();
-  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${iconFor(p.kind)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Nearby"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
+  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${iconFor(p.kind)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
     || '<div class="item"><span class="sub">Looking for devices… Open Beam on the other device.</span></div>';
   openSheet(`<h2>${esc(title || "Send " + pendingLabel())}</h2>
     <p>${files.length ? fmtSize(files.reduce((a, f) => a + f.size, 0)) + ". " : ""}Pick one device or several.</p>
@@ -2696,6 +2792,7 @@ const SET_ICONS = {
   eye: SI("M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"),
   sync: SI("M20 8a8 8 0 0 0-14.3-2.4L4 7.5M4 4v3.5h3.5M4 16a8 8 0 0 0 14.3 2.4L20 16.5M20 20v-3.5h-3.5M9 12h6"),
   pin: SI("M7 11V8a5 5 0 0 1 10 0v3M6 11h12v9H6zM12 15v2"),
+  shield: SI("M12 3l7 3v5.5c0 4.3-3 7.9-7 9.5-4-1.6-7-5.2-7-9.5V6zM9 12l2.2 2.2L15.5 10"),
   out: SI("M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M10 16l-4-4 4-4M6 12h10"),
 };
 const CHEV = '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -2731,7 +2828,6 @@ function showSettings() {
     <h3>This device</h3>
     <div class="group">
       <label class="opt field"><i class="ico">${SET_ICONS.name}</i><span>Name</span><input type="text" id="nm" maxlength="40" value="${esc(S.name)}" aria-label="Device name"></label>
-      <label class="opt"><i class="ico">${SET_ICONS.eye}</i><span>Visible to everyone nearby<small>Off: only your own and paired devices see it</small></span><input type="checkbox" class="toggle" id="nb" ${S.nearby ? "checked" : ""}></label>
       ${navRow("rxPage", "receive", "Receiving", receivingSummary())}
       ${navRow("pairPage", "pair", "Paired devices", pairedN ? pairedN + " paired" : "Send with someone else's device")}
     </div>
@@ -2784,7 +2880,7 @@ function receivingPage() {
     <h3>Relay</h3>
     <div class="group">
       <label class="opt"><span>Ask before using the relay<small>When a device can't be reached directly, check with you before sending through Beam's relay server</small></span><input type="checkbox" class="toggle" id="ra" ${store.get("relayAsk", true) ? "checked" : ""}></label>
-      <div class="item relay-use"><span>Relay use this month<small id="relayUse">${relayUseText()}</small></span></div>
+      <div class="opt relay-use"><span>Relay use this month<small id="relayUse">${relayUseText()}</small></span></div>
     </div>
     ${!native && "Notification" in window && Notification.permission !== "granted" ? '<h3>Alerts</h3><div class="group"><div class="opt"><span>Notifications<small>Alerts when this tab is in the background</small></span><button class="btn ghost small" id="nt">Enable</button></div></div>' : ""}`,
   () => {
@@ -2804,7 +2900,7 @@ function pairedPage() {
   const mineIds = new Set(S.peers.filter((p) => p.mine).map((p) => p.id).concat((S.offlineAll || []).map((p) => p.id)));
   const status = (id) => mineIds.has(id) ? "My device, doesn't need pairing" : S.peers.some((p) => p.id === id) ? "Online now" : dup.pairs.includes(id) ? "Old copy" : "Not online now";
   settingsPage("Paired devices", `
-    <p>Your own devices find each other automatically. Pair to send with someone else's device, even when it's not nearby.</p>
+    <p>Your own devices find each other automatically. Pair to send with someone else's device: it's the only way devices on different accounts can see each other.</p>
     ${n ? `<div class="group"><button class="nav" id="dedupe"><i class="ico">${SET_ICONS.sync}</i><span>Remove ${n} duplicate${n === 1 ? "" : "s"}<small>Old copies left by sign-in trouble or re-pairing</small></span>${CHEV}</button></div>` : ""}
     ${paired.length ? `<div class="group">${paired.map(([id, p]) => `<div class="opt"><span>${esc(p.name)}<small>${status(id)}, ${shortId(id)}</small></span><button class="btn danger small" data-unpair="${id}">Remove</button></div>`).join("")}</div>` : ""}
     <h3>Pair a device</h3>
@@ -2841,11 +2937,13 @@ function accountPage() {
       <div class="opt"><span>${S.user ? esc(S.user.name) : "Not signed in"}<small>${S.user ? "Username " + esc(S.user.username) + (S.user.admin ? ". You manage this Beam" : "") : ""}</small></span></div>
       ${S.user && S.user.admin ? navRow("ppl", "people", "Manage people", S.user.owner ? "Add people, reset PINs, sign out devices" : "See who uses Beam, sign out devices") : ""}
       ${navRow("cpin", "pin", "Change PIN", "")}
+      ${navRow("tfa", "shield", "Two-step sign-in", S.user && S.user.tfa ? `On · ${S.user.rc || 0} recovery code${S.user.rc === 1 ? "" : "s"} left` : "Off: new devices need only your PIN")}
     </div>
     <div class="group">${navRow("sout", "out", "Sign out of this device", "", "danger")}</div>`,
   () => {
     if ($("#ppl")) $("#ppl").onclick = () => { sheetOnClose = null; S.adminOpen = true; showPeople(); wsSend({ t: "admin-list" }); };
     $("#cpin").onclick = () => { sheetOnClose = null; showChangePin(); };
+    $("#tfa").onclick = () => { sheetOnClose = null; showTfa(); };
     $("#sout").onclick = () => { if (confirm("Sign out of Beam on this device?")) { sheetOnClose = null; closeSheet(); wsSend({ t: "logout" }); } };
   });
 }
@@ -2915,11 +3013,10 @@ async function connectionTest() {
 
 function saveSettings() {
   // Every field is optional: each Settings page has only some of them.
-  const nm = $("#nm"), nb = $("#nb"), aa = $("#aa"), ol = $("#ol"), cv = $("#cv"), ra = $("#ra");
+  const nm = $("#nm"), aa = $("#aa"), ol = $("#ol"), cv = $("#cv"), ra = $("#ra");
   if (ra) store.set("relayAsk", ra.checked);
   let changed = false;
   if (nm) { const name = nm.value.trim().slice(0, 40) || S.name; if (name !== S.name) { S.name = name; changed = true; store.set("name", S.name); } }
-  if (nb && nb.checked !== S.nearby) { S.nearby = nb.checked; changed = true; store.set("nearby", S.nearby); }
   if (aa) { S.autoAccept = aa.checked; store.set("autoAccept", S.autoAccept); }
   if (ol) { S.openLinks = ol.checked; store.set("openLinks", S.openLinks); }
   if (cv && cv.checked !== (S.convert !== false)) { S.convert = cv.checked; store.set("convert", S.convert); native.postMessage({ op: "setConvert", on: S.convert }); }
@@ -3000,6 +3097,10 @@ const AUTH = {
   setup: {
     title: "Set up Beam", lede: "You're the first one here. Create the admin account, then invite everyone else from Settings.", cta: "Create admin account", busy: "Creating…",
   },
+  code: {
+    title: "Two-step sign-in", lede: "Enter the 6-digit code from your authenticator app.", cta: "Sign in", busy: "Checking…",
+    switchTo: "signin", switchLead: "Not you?", switchLabel: "Start over",
+  },
 };
 function showSignIn(mode) {
   const A = AUTH[mode] || AUTH.signin;
@@ -3014,8 +3115,10 @@ function showSignIn(mode) {
       text("su_name", "Your name", 'autocomplete="name"') + text("su_user", "Username", user, "Short and lowercase, like will.") +
       pin("su_pin", "Choose a PIN", "new-password", "6 to 12 digits.") + pin("su_pin2", "Confirm PIN", "new-password")
     : mode === "invite"
-    ? text("in_user", "Username", user) + text("in_code", "Invite code", 'autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-2345"', "It works once, for 7 days.") +
+    ? text("in_user", "Username", user) + text("in_code", "Invite code", 'autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH-JKLM-NPQR"', "It works once, for 24 hours.") +
       pin("in_pin", "Choose a PIN", "new-password", "6 to 12 digits.") + pin("in_pin2", "Confirm PIN", "new-password")
+    : mode === "code"
+    ? text("li_otp", "Code", 'inputmode="numeric" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="123456"', "Lost your phone? Enter one of your recovery codes instead.")
     : text("li_user", "Username", user) + pin("li_pin", "PIN", "current-password");
   $("#authBody").innerHTML = `<img class="auth-mark" src="/icon.svg" alt="" width="52" height="52">
     <h1>${A.title}</h1><p class="lede">${A.lede}</p>
@@ -3024,12 +3127,21 @@ function showSignIn(mode) {
       <button class="btn primary" id="go" type="submit">${A.cta}</button>
     </form>
     ${A.switchTo ? `<p class="switch">${A.switchLead} <button type="button" id="${A.switchTo === "invite" ? "inv" : "back"}">${A.switchLabel}</button></p>` : ""}
-    <p class="foot">${mode === "setup" ? "The setup code stops working once the admin account exists." : "Beam is invite-only. Ask the person who runs your Beam for an invite."}</p>`;
+    <p class="foot">${mode === "setup" ? "The setup code stops working once the admin account exists." : mode === "code" ? "No phone and no recovery codes? The owner of this Beam can reset your PIN." : "Beam is invite-only. Ask the person who runs your Beam for an invite."}</p>`;
   $("#auth").hidden = false;
   const v = (id) => ($("#" + id) ? $("#" + id).value.trim() : "");
   const p = mode === "setup" ? "su" : mode === "invite" ? "in" : "li";
+  if (mode === "invite" && S.joinPrefill) { $("#in_user").value = S.joinPrefill.user; $("#in_code").value = S.joinPrefill.code; }
   $("#authForm").onsubmit = (e) => {
     e.preventDefault();
+    if (mode === "code") {
+      const c = v("li_otp");
+      if (!/^\d{6}$/.test(c.replace(/\s/g, "")) && c.replace(/[^A-Za-z0-9]/g, "").length !== 8) return authError("Enter the 6-digit code, or a recovery code like ABCD-EFGH.");
+      if (!S.pendingLogin) return showSignIn("signin");
+      if (!ws || ws.readyState !== 1) return authError("Can't reach Beam. Check your connection and try again.");
+      authBusy(true);
+      return wsSend({ t: "login", user: S.pendingLogin.user, pin: S.pendingLogin.pin, otp: c });
+    }
     const pinOk = /^\d{6,12}$/.test(v(p + "_pin"));
     const problem =
       mode === "setup" && !v("su_code") ? "Enter the setup code." :
@@ -3044,7 +3156,7 @@ function showSignIn(mode) {
     authBusy(true);
     if (mode === "setup") wsSend({ t: "setup", code: v("su_code"), name: v("su_name"), user: v("su_user"), pin: v("su_pin") });
     else if (mode === "invite") wsSend({ t: "login", user: v("in_user"), invite: v("in_code"), pin: v("in_pin") });
-    else wsSend({ t: "login", user: v("li_user"), pin: v("li_pin") });
+    else { S.pendingLogin = { user: v("li_user"), pin: v("li_pin") }; wsSend({ t: "login", user: v("li_user"), pin: v("li_pin") }); }
   };
   document.querySelectorAll("#authBody .reveal").forEach((b) => (b.onclick = () => {
     const i = $("#" + b.dataset.for), show = i.type === "password";
@@ -3052,7 +3164,7 @@ function showSignIn(mode) {
     b.textContent = show ? "Hide" : "Show";
   }));
   if ($("#inv")) $("#inv").onclick = () => showSignIn("invite");
-  if ($("#back")) $("#back").onclick = () => showSignIn("signin");
+  if ($("#back")) $("#back").onclick = () => { S.pendingLogin = null; showSignIn("signin"); };
   const first = $("#authBody input");
   if (first) first.focus();
 }
@@ -3074,11 +3186,14 @@ function authError(msg) {
   const box = $("#authErr");
   box.textContent = msg;
   box.hidden = false;
-  if (S.signInMode === "signin" && $("#li_user").value) { $("#li_pin").focus(); $("#li_pin").select(); }
+  if (S.signInMode === "signin" && $("#li_user") && $("#li_user").value) { $("#li_pin").focus(); $("#li_pin").select(); }
+  if (S.signInMode === "code" && $("#li_otp")) { $("#li_otp").focus(); $("#li_otp").select(); }
 }
 function hideSignIn() {
   clearTimeout(authTimer);
   S.authOpen = false;
+  S.pendingLogin = null; // the PIN is only held in memory between the PIN and code steps
+  S.joinPrefill = null;
   $("#auth").hidden = true;
   $("#authBody").innerHTML = "";
 }
@@ -3104,11 +3219,12 @@ function showPeople() {
   const isOwner = !!(S.user && S.user.owner);
   const ownerRow = users.find((u) => u.owner);
   const rows = users.map((u) => {
-    const status = u.status === "invited" ? (u.invite ? `Invited · code <b>${esc(u.invite)}</b>` : "Invite expired") : `${u.devices.length} device${u.devices.length === 1 ? "" : "s"}${u.locked ? " · locked (too many wrong PINs)" : ""}`;
+    const left = u.invite && u.invite.exp ? Math.max(1, Math.round((u.invite.exp - Date.now()) / 3600000)) : 0;
+    const status = u.status === "invited" ? (u.invite ? `Invited · invite works for ${left} more hour${left === 1 ? "" : "s"}` : "Invite expired or used up. Make a new one") : `${u.devices.length} device${u.devices.length === 1 ? "" : "s"}${u.tfa ? " · two-step on" : ""}${u.locked ? " · locked (too many wrong PINs)" : ""}${u.invite ? ` · PIN reset pending (${left}h)` : ""}`;
     const canSignOut = isOwner || !u.owner;
     const devs = u.devices.map((d) => `<div class="item" style="padding-left:14px"><span>${esc(d.name)} <span class="sub">${d.online ? "online" : "offline"}</span></span>${canSignOut ? `<button class="btn ghost small" data-rmdev="${esc(d.id)}">Sign out</button>` : ""}</div>`).join("");
     const self = S.user && u.username === S.user.username;
-    const btns = isOwner ? `<span class="row" style="gap:6px;display:flex"><button class="btn ghost small" data-reset="${esc(u.username)}">${u.status === "invited" ? "New code" : "Reset PIN"}</button>${self || u.owner ? "" : `<button class="btn danger small" data-rm="${esc(u.username)}">Remove</button>`}</span>` : "";
+    const btns = isOwner ? `<span class="row" style="gap:6px;display:flex"><button class="btn ghost small" data-reset="${esc(u.username)}" data-active="${u.status === "invited" ? "" : "1"}" data-tfa="${u.tfa ? "1" : ""}">${u.status === "invited" ? "New invite" : "Reset PIN"}</button>${self || u.owner ? "" : `<button class="btn danger small" data-rm="${esc(u.username)}">Remove</button>`}</span>` : "";
     return `<div class="item" style="flex-wrap:wrap"><span style="min-width:0">${esc(u.name)} <span class="sub">${esc(u.username)}${u.owner ? " · owner" : u.admin ? " · admin" : ""}</span><br><span class="sub">${status}</span></span>
       ${btns}</div>${devs}`;
   }).join("");
@@ -3120,22 +3236,94 @@ function showPeople() {
     <div class="actions"><button class="btn ghost" id="cx">Done</button>${isOwner ? '<button class="btn primary" id="add">Add</button>' : ""}</div>`, () => { S.adminOpen = false; });
   $("#cx").onclick = closeSheet;
   if ($("#add")) $("#add").onclick = () => wsSend({ t: "admin-add", name: $("#np_name").value.trim(), user: $("#np_user").value.trim() });
-  document.querySelectorAll("[data-reset]").forEach((b) => (b.onclick = () => wsSend({ t: "admin-reset", user: b.dataset.reset })));
+  document.querySelectorAll("[data-reset]").forEach((b) => (b.onclick = () => {
+    if (b.dataset.active && !confirm(`Reset ${b.dataset.reset}'s PIN? You'll get a one-time code for them to choose a new PIN.${b.dataset.tfa ? " Their two-step sign-in will be turned off too." : ""} Devices they're already signed in on stay signed in.`)) return;
+    wsSend({ t: "admin-reset", user: b.dataset.reset });
+  }));
   document.querySelectorAll("[data-rm]").forEach((b) => (b.onclick = () => { if (confirm(`Remove ${b.dataset.rm}? Their devices are signed out right away.`)) wsSend({ t: "admin-remove", user: b.dataset.rm }); }));
   document.querySelectorAll("[data-rmdev]").forEach((b) => (b.onclick = () => wsSend({ t: "admin-remove-device", id: b.dataset.rmdev })));
 }
 
+// The code rides in the part of the link after "#", which browsers never send to any server, so it
+// doesn't end up in server or proxy logs. The app removes it from the address bar as soon as it opens.
+const inviteLink = (user, code) => `${location.origin}/#join=${encodeURIComponent(user)}~${encodeURIComponent(code)}`;
 function showInvite(m) {
   S.inviteOpen = true;
-  const msg = `You're invited to Beam!\nOpen ${location.origin} (or the Beam app), tap "I have an invite code", and enter:\nUsername: ${m.user}\nInvite code: ${m.code}\nThen choose your own PIN. The code works for 7 days.`;
+  const link = inviteLink(m.user, m.code);
+  const what = m.reset ? "reset your Beam PIN" : "join Beam";
+  const msg = `${m.reset ? "Here's how to set a new Beam PIN." : "You're invited to Beam!"}\nOpen this link to ${what} (it works once, for 24 hours):\n${link}\n\nOr in the Beam app, choose "Use an invite code" and enter:\nUsername: ${m.user}\nCode: ${m.code}\nThen choose your own PIN.`;
   sheetOnClose = null;
-  openSheet(`<h2>${m.reset ? "New code for " : "Invite "}${esc(m.name)}</h2>
-    <p>Send ${esc(m.name)} their username and this code. They'll choose their own PIN.</p>
+  openSheet(`<h2>${m.reset ? "New PIN code for " : "Invite "}${esc(m.name)}</h2>
+    <p>Send ${esc(m.name)} this link privately, in a text or direct message to them, not a group chat. They'll choose their own PIN.</p>
     <div class="list"><div class="item"><span>Username</span><b>${esc(m.user)}</b></div></div>
-    <div class="code">${esc(m.code)}</div><p><small>Works once, for 7 days.</small></p>
-    <div class="actions"><button class="btn ghost" id="cp">Copy message</button><button class="btn primary" id="ok">Done</button></div>`, () => { S.inviteOpen = false; if (S.adminOpen) { showPeople(); wsSend({ t: "admin-list" }); } });
+    <div class="code" style="font-size:20px;letter-spacing:.08em">${esc(m.code)}</div>
+    <p><small>Works once, for 24 hours, and stops after 5 wrong tries. This is the only time it's shown: if it gets lost, make a new one. You'll get an alert when it's used.${m.hadTfa ? " Their two-step sign-in is now off; they can turn it back on in Settings." : ""}</small></p>
+    <div class="actions"><button class="btn ghost" id="cpl">Copy link</button><button class="btn ghost" id="cp">Copy message</button><button class="btn primary" id="ok">Done</button></div>`, () => { S.inviteOpen = false; if (S.adminOpen) { showPeople(); wsSend({ t: "admin-list" }); } });
   $("#cp").onclick = () => navigator.clipboard.writeText(msg).then(() => toast("Copied"));
+  $("#cpl").onclick = () => navigator.clipboard.writeText(link).then(() => toast("Link copied"));
   $("#ok").onclick = closeSheet;
+}
+
+// ----- two-step sign-in (authenticator app) -----
+async function loadQr() {
+  if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
+  return !!window.qrcode;
+}
+function showTfa(step) {
+  S.tfaOpen = true;
+  S.tfaStep = step || null;
+  const on = !!(S.user && S.user.tfa);
+  const err = `<div class="alert tfa-err" id="tfaErr" role="alert" hidden></div>`;
+  const codeIn = (ph) => `<input type="text" id="tfaCode" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="${ph}" style="margin-top:10px">`;
+  const close = () => { S.tfaOpen = false; S.tfaStep = null; };
+  sheetOnClose = null;
+  if (step && step.codes) {
+    const list = step.codes.map((c) => `<code>${esc(c)}</code>`).join("");
+    openSheet(`<h2>${step.renewed ? "New recovery codes" : "Two-step sign-in is on"}</h2>
+      <p>Save these recovery codes somewhere safe, like a password manager. If you lose your phone, each one signs you in once instead of an app code.${step.renewed ? " Your old recovery codes no longer work." : ""}</p>
+      <div class="rc-grid">${list}</div>
+      <p class="hint">Devices you're already signed in on stay signed in. From now on, a new device needs your PIN and a code.</p>
+      <div class="actions"><button class="btn ghost" id="tfaCopy">Copy codes</button><button class="btn primary" id="tfaDone">I saved them</button></div>`, close);
+    $("#tfaCopy").onclick = () => navigator.clipboard.writeText("Beam recovery codes (" + (S.user ? S.user.username : "") + "):\n" + step.codes.join("\n")).then(() => toast("Copied"));
+    $("#tfaDone").onclick = () => showTfa();
+    return;
+  }
+  if (step && step.setup) {
+    const secret = step.setup.secret.match(/.{1,4}/g).join(" ");
+    openSheet(`<h2>Set up your authenticator</h2>
+      <p>Scan this with an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Authy and others work).</p>
+      <div class="qr" id="tfaQr"></div>
+      <p class="hint">Can't scan? On this phone, <a href="${esc(step.setup.uri)}">open it in your authenticator app</a>, or type this key in:</p>
+      <div class="code tfa-key">${esc(secret)}</div>
+      <p>Then enter the 6-digit code the app shows.</p>
+      ${codeIn("123456")}${err}
+      <div class="actions"><button class="btn ghost" id="tfaCx">Cancel</button><button class="btn primary" id="tfaGo">Turn on</button></div>`, close);
+    loadQr().then((ok) => { if (!ok || !$("#tfaQr")) return; const q = qrcode(0, "M"); q.addData(step.setup.uri); q.make(); $("#tfaQr").innerHTML = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); });
+    $("#tfaCx").onclick = () => showTfa();
+    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-enable", code: $("#tfaCode").value.trim() }); };
+    $("#tfaCode").focus();
+    return;
+  }
+  if (!on) {
+    openSheet(`<h2>Two-step sign-in</h2>
+      <p>Signing in on a new device will need your PIN <b>and</b> a 6-digit code from an authenticator app on your phone. Someone who learns your PIN still can't get in.</p>
+      <p class="hint">Devices you're already signed in on aren't affected.</p>
+      <div class="actions"><button class="btn ghost" id="tfaCx">Not now</button><button class="btn primary" id="tfaGo">Set up</button></div>`, close);
+    $("#tfaCx").onclick = closeSheet;
+    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; wsSend({ t: "2fa-begin" }); };
+    return;
+  }
+  const pinAttrs = 'inputmode="numeric" autocomplete="off" maxlength="12"';
+  openSheet(`<h2>Two-step sign-in</h2>
+    <p>On. New devices need your PIN and a code from your authenticator app. ${S.user.rc || 0} recovery code${S.user.rc === 1 ? "" : "s"} left.</p>
+    <p class="hint">To make new recovery codes or turn this off, enter your PIN and a current code.</p>
+    <input type="password" id="tfaPin" placeholder="PIN" ${pinAttrs}>
+    ${codeIn("Code from the app, or a recovery code")}${err}
+    <div class="actions"><button class="btn danger" id="tfaOff">Turn off</button><button class="btn ghost" id="tfaNew">New recovery codes</button><button class="btn primary" id="tfaCx">Done</button></div>`, close);
+  const go = (t) => { $("#tfaErr").hidden = true; wsSend({ t, pin: $("#tfaPin").value, code: $("#tfaCode").value.trim() }); };
+  $("#tfaOff").onclick = () => { if (confirm("Turn off two-step sign-in? New devices will need only your PIN.")) go("2fa-off"); };
+  $("#tfaNew").onclick = () => go("2fa-new-codes");
+  $("#tfaCx").onclick = closeSheet;
 }
 
 // ---------- start ----------
@@ -3169,6 +3357,12 @@ function showInvite(m) {
       if (files.length || text) showRecipients(files, text || null);
     })();
   };
+  // Opened from an invite link (#join=username~CODE): fill in the invite form, then drop the code from the address bar.
+  const jm = /^#join=([^~&]{2,64})~([A-Za-z0-9-]{8,40})$/.exec(location.hash);
+  if (jm) {
+    try { S.joinPrefill = { user: decodeURIComponent(jm[1]).slice(0, 32), code: decodeURIComponent(jm[2]) }; S.signInMode = "invite"; } catch {}
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   const q = new URLSearchParams(location.search);
   const shared = [q.get("title"), q.get("text"), q.get("url")].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join("\n");
   if (shared) { S.pending = { files: [], text: shared }; history.replaceState(null, "", location.pathname + (nativeKind ? "?app=" + nativeKind : "")); }

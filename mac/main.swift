@@ -1675,6 +1675,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
   /// One safe path component: no slashes, no leading dots, never "." or "..".
   func safeName(_ s: String) -> String {
     var n = (s as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
+    // Invisible direction and zero-width characters can disguise "evil.app" as "evil-app.png".
+    n = n.replacingOccurrences(of: "[\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{2064}\u{2066}-\u{2069}\u{FEFF}]", with: "", options: .regularExpression)
     while n.hasPrefix(".") { n.removeFirst() }
     return n.isEmpty ? "file" : n
   }

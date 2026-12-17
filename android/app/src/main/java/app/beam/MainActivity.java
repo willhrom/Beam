@@ -264,6 +264,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     else if ("pairing".equals(type)) showPairing();
     else if ("toast".equals(type)) Toast.makeText(this, (String) arg, Toast.LENGTH_SHORT).show();
     else if ("login".equals(type)) showSignIn(null);
+    else if ("login-2fa".equals(type)) showSignIn("code");
     else if ("relay-use".equals(type)) showRelayUse();
     else if ("relay-ask".equals(type)) {
       Object[] a = (Object[]) arg;
@@ -281,7 +282,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     }
     status.setText(beam.needLogin ? "Sign in to use Beam"
         : !beam.online ? (beam.nearby.usable() ? "No internet · offline sharing with nearby phones" : "Connecting…")
-        : "Visible as " + beam.prefs.name + " · " + (beam.prefs.nearby ? "Everyone nearby" : "My devices only")
+        : "Visible as " + beam.prefs.name + " · My devices"
           + (beam.prefs.enabled ? "" : "\nOnly while Beam is open. To receive when it's closed, turn on \"Stay reachable\" in Settings."));
 
     // peers: each bubble is rebuilt only when something about that device changed
@@ -875,8 +876,6 @@ public class MainActivity extends Activity implements Beam.Listener {
     nameRow.addView(Ui.text(this, "Name", 15, Ui.TEXT, false));
     nameRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
     addRow(dev, nameRow);
-    Switch nb = switchRow(dev, "eye", "Visible to everyone nearby", "Off: only your own and paired devices see it", beam.prefs.nearby);
-    nb.setOnCheckedChangeListener((v, on) -> { beam.prefs.nearby = on; beam.prefs.save(); beam.updateServer(); });
     Switch on = switchRow(dev, "radio", "Stay reachable when Beam is closed", "Beam always works while it's open", beam.prefs.enabled);
     on.setOnCheckedChangeListener((v, isOn) -> {
       beam.prefs.enabled = isOn;
@@ -1156,7 +1155,7 @@ public class MainActivity extends Activity implements Beam.Listener {
       if (signInDialog != null) { signInDialog.dismiss(); signInDialog = null; }
       return;
     }
-    if (mode == null) mode = beam.needSetup ? "setup" : signInMode != null && !"setup".equals(signInMode) ? signInMode : "signin";
+    if (mode == null) mode = beam.needSetup ? "setup" : "code".equals(signInMode) && beam.pendPin == null ? "signin" : signInMode != null && !"setup".equals(signInMode) ? signInMode : "signin";
     // Same screen already showing (an error came back, or we reconnected): keep what was typed.
     if (signInDialog != null && signInDialog.isShowing() && mode.equals(signInMode)) {
       if (beam.loginError != null) { authError(beam.loginError); beam.loginError = null; }
@@ -1166,7 +1165,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (signInDialog != null) signInDialog.dismiss();
     signInMode = mode;
     final String m = mode;
-    final boolean setup = "setup".equals(m), invite = "invite".equals(m);
+    final boolean setup = "setup".equals(m), invite = "invite".equals(m), twoStep = "code".equals(m);
 
     LinearLayout col = Ui.col(this);
     int pad = Ui.dp(this, 28);
@@ -1174,19 +1173,21 @@ public class MainActivity extends Activity implements Beam.Listener {
     android.widget.ImageView mark = new android.widget.ImageView(this);
     mark.setImageResource(R.mipmap.ic_launcher);
     col.addView(mark, Ui.lp(Ui.dp(this, 56), Ui.dp(this, 56)));
-    TextView heading = Ui.text(this, setup ? "Set up Beam" : invite ? "Join with an invite" : "Sign in", 28, Ui.TEXT, true);
+    TextView heading = Ui.text(this, setup ? "Set up Beam" : invite ? "Join with an invite" : twoStep ? "Two-step sign-in" : "Sign in", 28, Ui.TEXT, true);
     heading.setLetterSpacing(-0.02f);
     col.addView(heading, Ui.margins(this, -1, -2, 0, 24, 0, 6));
     col.addView(Ui.text(this, setup ? "You're the first one here. Create the admin account, then invite everyone else from Settings."
         : invite ? "Enter the username and code from your invite, then choose a PIN you'll remember."
+        : twoStep ? "Enter the 6-digit code from your authenticator app."
         : "Use your Beam username and PIN. This phone stays signed in.", 15, Ui.DIM, false), Ui.margins(this, -1, -2, 0, 0, 0, 14));
 
     int text = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
     int pinType = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD;
-    final EditText code = authField(col, setup ? "Setup code" : "Invite code", setup ? null : "It works once, for 7 days.", text | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS, setup || invite);
+    final EditText code = authField(col, setup ? "Setup code" : "Invite code", setup ? null : "It works once, for 24 hours.", text | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS, setup || invite);
+    final EditText otp = authField(col, "Code", "Lost your phone? Enter one of your recovery codes instead.", text | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS, twoStep);
     final EditText name = authField(col, "Your name", null, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS, setup);
-    final EditText user = authField(col, "Username", null, text, true);
-    final EditText pin = authField(col, setup || invite ? "Choose a PIN" : "PIN", setup || invite ? "6 to 12 digits." : null, pinType, true);
+    final EditText user = authField(col, "Username", null, text, !twoStep);
+    final EditText pin = authField(col, setup || invite ? "Choose a PIN" : "PIN", setup || invite ? "6 to 12 digits." : null, pinType, !twoStep);
     final EditText pin2 = authField(col, "Confirm PIN", null, pinType, setup || invite);
 
     signInError = Ui.text(this, "", 14, 0xFFFFB9B9, false);
@@ -1200,6 +1201,14 @@ public class MainActivity extends Activity implements Beam.Listener {
 
     signInCta = setup ? "Create admin account" : invite ? "Join Beam" : "Sign in";
     signInGo = Ui.button(this, signInCta, Ui.ACCENT, Color.WHITE, v -> {
+      if (twoStep) {
+        String c = otp.getText().toString().trim();
+        if (!c.replaceAll("\\s", "").matches("\\d{6}") && c.replaceAll("[^A-Za-z0-9]", "").length() != 8) { authError("Enter the 6-digit code, or a recovery code like ABCD-EFGH."); return; }
+        if (beam.pendPin == null) { showSignIn("signin"); return; }
+        authBusy(true);
+        beam.loginCode(c);
+        return;
+      }
       String u = user.getText().toString().trim(), p = pin.getText().toString();
       String problem = setup && code.getText().toString().trim().isEmpty() ? "Enter the setup code."
           : setup && name.getText().toString().trim().isEmpty() ? "Enter your name."
@@ -1219,13 +1228,14 @@ public class MainActivity extends Activity implements Beam.Listener {
     col.addView(signInGo, Ui.margins(this, -1, -2, 0, 18, 0, 0));
 
     if (!setup) {
-      TextView other = Ui.text(this, invite ? "Already have a PIN? Sign in" : "New here? Use an invite code", 14, Ui.ACCENT2, true);
+      TextView other = Ui.text(this, invite ? "Already have a PIN? Sign in" : twoStep ? "Not you? Start over" : "New here? Use an invite code", 14, Ui.ACCENT2, true);
       other.setGravity(Gravity.CENTER);
       other.setPadding(0, Ui.dp(this, 16), 0, Ui.dp(this, 16));
-      other.setOnClickListener(v -> showSignIn(invite ? "signin" : "invite"));
+      other.setOnClickListener(v -> { if (twoStep) { beam.pendUser = null; beam.pendPin = null; } showSignIn(invite || twoStep ? "signin" : "invite"); });
       col.addView(other, Ui.lp(-1, -2));
     }
     TextView foot = Ui.text(this, setup ? "The setup code stops working once the admin account exists."
+        : twoStep ? "No phone and no recovery codes? The owner of this Beam can reset your PIN."
         : "Beam is invite-only. Ask the person who runs your Beam for an invite.", 12.5f, Ui.DIM, false);
     foot.setGravity(Gravity.CENTER);
     col.addView(foot, Ui.margins(this, -1, -2, 0, 14, 0, 0));

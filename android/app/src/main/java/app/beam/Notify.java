@@ -45,7 +45,7 @@ final class Notify {
   private static int idFor(Transfer t) { return 1000 + (t.tid.hashCode() & 0xffff); }
 
   Notification status(Beam b) {
-    String text = b.needLogin ? "Open Beam to sign in" : !b.online ? "Connecting…" : b.prefs.nearby ? "Visible to everyone nearby as " + b.prefs.name : "Visible to your devices as " + b.prefs.name;
+    String text = b.needLogin ? "Open Beam to sign in" : !b.online ? "Connecting…" : "Visible to your devices as " + b.prefs.name;
     return new Notification.Builder(c, CH_STATUS)
         .setSmallIcon(R.drawable.ic_stat)
         .setContentTitle("Beam is ready")
@@ -112,6 +112,18 @@ final class Notify {
         .setContentTitle("New sign-in to your Beam account")
         .setContentText("\"" + device + "\" just signed in.")
         .setStyle(new Notification.BigTextStyle().bigText("\"" + device + "\" just signed in to your Beam account. If this wasn't you, change your PIN in Settings and ask the admin to sign that device out."))
+        .setContentIntent(openApp())
+        .setAutoCancel(true)
+        .build());
+  }
+
+  /** To the owner: someone just used an invite. */
+  void joinedAlert(String who, String device) {
+    nm.notify(10, new Notification.Builder(c, CH_REQUEST)
+        .setSmallIcon(R.drawable.ic_stat)
+        .setContentTitle(who + " joined Beam")
+        .setContentText(who + " used their invite on \"" + device + "\".")
+        .setStyle(new Notification.BigTextStyle().bigText(who + " used their invite on \"" + device + "\". If that wasn't them, the invite got out: remove them in Settings › Manage people, then send a new invite privately."))
         .setContentIntent(openApp())
         .setAutoCancel(true)
         .build());

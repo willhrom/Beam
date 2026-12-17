@@ -221,7 +221,7 @@ final class Ui {
       android.widget.Toast.makeText(c, p.name, android.widget.Toast.LENGTH_LONG).show();
       return true;
     });
-    String label = note != null ? note : (paired ? "My device" : "Nearby") + (offline ? " · offline" : "");
+    String label = note != null ? note : (paired ? "My device" : "Paired") + (offline ? " · offline" : "");
     TextView tag = text(c, label, 11, note != null || paired ? ACCENT2 : DIM, false);
     tag.setGravity(Gravity.CENTER);
     box.addView(tag, lp(-2, -2));

@@ -933,7 +933,11 @@ namespace Beam
         {
             var safe = Path.GetFileName(s ?? "");
             foreach (var c in Path.GetInvalidFileNameChars()) safe = safe.Replace(c, '_');
-            safe = safe.TrimStart('.').Trim();
+            // Invisible direction and zero-width characters can disguise "evil.exe" as "evil-exe.png".
+            safe = System.Text.RegularExpressions.Regex.Replace(safe, "[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]", "");
+            // Windows drops trailing dots and spaces, and treats CON, NUL, COM1… as devices.
+            safe = safe.TrimStart('.').Trim().TrimEnd('.', ' ');
+            if (System.Text.RegularExpressions.Regex.IsMatch(safe, "^(con|prn|aux|nul|com\\d|lpt\\d)(\\..*)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) safe = "_" + safe;
             return safe.Length == 0 ? "file" : safe;
         }
 

@@ -91,6 +91,16 @@ final class Prefs {
     save();
   }
 
+  // Devices seen signing their offers' details: from then on, unsigned offers from them are refused.
+  boolean isSigner(String id) { return sp.getStringSet("signers", java.util.Collections.emptySet()).contains(id); }
+  void markSigner(String id) {
+    java.util.Set<String> s = sp.getStringSet("signers", java.util.Collections.emptySet());
+    if (s.contains(id)) return;
+    java.util.Set<String> n = new java.util.HashSet<>(s);
+    n.add(id);
+    sp.edit().putStringSet("signers", n).apply();
+  }
+
   void save() {
     JSONObject o = new JSONObject();
     try {

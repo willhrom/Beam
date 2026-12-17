@@ -139,7 +139,8 @@ final class Transfer {
 
   static String cleanName(String n) {
     if (n == null) n = "";
-    n = n.replaceAll("[/\\\\:\\u0000-\\u001f]", "_").replaceAll("^\\.+", "");
+    // Also drop invisible direction and zero-width characters, which can disguise "evil.apk" as "evil-apk.png".
+    n = n.replaceAll("[\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF]", "").replaceAll("[/\\\\:\\u0000-\\u001f]", "_").replaceAll("^\\.+", "");
     if (n.length() > 180) n = n.substring(0, 180);
     return n.isEmpty() ? "file" : n;
   }
@@ -961,6 +962,14 @@ final class Transfer {
       if ("offer".equals(mode)) {
         d.put("name", beam.prefs.name).put("kind", "android");
         packFiles(d, filesJson());
+        // The file list, names and sizes and the sender's name are signed too (sig2 over "meta"), so
+        // nobody in between, not even the server, can relabel the transfer. The plain copies stay for
+        // older Beam versions.
+        JSONObject meta = new JSONObject().put("name", beam.prefs.name).put("kind", "android");
+        if (d.has("files")) meta.put("files", d.getJSONArray("files"));
+        else meta.put("fz", Crypto.hex(Crypto.sha256(d.getString("filesZ").getBytes(StandardCharsets.UTF_8)))).put("count", d.optInt("count"));
+        String m = meta.toString();
+        d.put("meta", m).put("sig2", beam.me.sign("beam-offer2|" + tid + "|" + peerId + "|" + sdp + "|" + Crypto.hex(Crypto.sha256(m.getBytes(StandardCharsets.UTF_8)))));
         markWaiting();
       }
       beam.signal(peerId, d);
