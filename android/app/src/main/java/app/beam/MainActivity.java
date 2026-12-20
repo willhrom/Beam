@@ -335,7 +335,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     for (Beam.Peer p : all) {
       ids.add(p.id);
       boolean mine = beam.prefs.paired.containsKey(p.id) || p.mine;
-      String k = p.name + "|" + noteFor(p) + "|" + mine + "|" + beam.isOfflineOnly(p.id) + "|" + p.kind + "|" + p.form + "|" + p.model + "|" + beam.isFav(p.id);
+      String k = p.name + "|" + noteFor(p) + "|" + mine + "|" + beam.isOfflineOnly(p.id) + "|" + p.kind + "|" + p.form + "|" + p.model + "|" + p.look + "|" + beam.isFav(p.id);
       LinearLayout b = bubbles.get(p.id);
       if (b == null || !k.equals(bubbleKeys.get(p.id))) {
         b = Ui.peerBubble(this, p, mine, noteFor(p), beam.isOfflineOnly(p.id));
@@ -353,7 +353,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     for (Beam.Peer p : beam.offline) {
       if (ids.contains(p.id)) continue;
       ids.add(p.id);
-      String k = "off|" + p.name + "|" + p.kind + "|" + p.form + "|" + p.model + "|" + beam.isFav(p.id);
+      String k = "off|" + p.name + "|" + p.kind + "|" + p.form + "|" + p.model + "|" + p.look + "|" + beam.isFav(p.id);
       LinearLayout b = bubbles.get(p.id);
       if (b == null || !k.equals(bubbleKeys.get(p.id))) {
         b = Ui.offlineBubble(this, p);

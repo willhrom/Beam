@@ -38,6 +38,7 @@ final class Beam {
     final String id, name, kind, pub;
     String form;       // what it physically is: phone, tablet, laptop, desktop, allinone, mini, studio or tower (null from older apps)
     String model;      // e.g. "Mac Studio (2022)", when the device knows
+    String look;       // which picture to show (res/drawable-nodpi/dev_<look>.png), when the device says
     String endpointId; // set when found nearby over Bluetooth
     boolean mine;      // signed in to the same account
     boolean local;     // the server says it's on our network
@@ -232,7 +233,7 @@ final class Beam {
       case "challenge": {
         JSONObject hello = new JSONObject()
             .put("t", "hello").put("pub", me.pub).put("sig", me.sign("beam-hello:" + m.getString("nonce")))
-            .put("name", prefs.name).put("kind", "android").put("form", myForm()).put("nearby", false).put("watch", new JSONArray(prefs.watch()))
+            .put("name", prefs.name).put("kind", "android").put("form", myForm()).put("look", myLook()).put("model", myModel()).put("nearby", false).put("watch", new JSONArray(prefs.watch()))
             .put("caps", new JSONArray().put("offline").put("inbox"));
         wsSend(hello);
         break;
@@ -288,6 +289,7 @@ final class Beam {
           peer.mine = p.optBoolean("mine");
           peer.form = p.isNull("form") ? null : p.optString("form", null);
           peer.model = p.isNull("model") ? null : p.optString("model", null);
+          peer.look = p.isNull("look") ? null : p.optString("look", null);
           if (p.optBoolean("offline")) { peer.seen = p.optLong("seen"); away.add(peer); continue; }
           list.add(peer);
           Prefs.Paired pp = prefs.paired.get(peer.id);
@@ -692,6 +694,35 @@ final class Beam {
   }
 
   // ---------- account ----------
+  /** This phone's picture: Pixel, Galaxy S, Z Fold, Z Flip or Galaxy Tab when we can tell, otherwise a plain Android phone or tablet. */
+  String myLook() {
+    String maker = android.os.Build.MANUFACTURER == null ? "" : android.os.Build.MANUFACTURER.toLowerCase(java.util.Locale.ROOT);
+    String model = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.toUpperCase(java.util.Locale.ROOT);
+    boolean tablet = "tablet".equals(myForm());
+    if (maker.contains("google")) {
+      if (model.contains("FOLD")) return "galaxyfold"; // a book-style foldable
+      return tablet ? "androidtablet" : "pixel";
+    }
+    if (maker.contains("samsung")) {
+      // Samsung model codes: SM-F9xx Fold, SM-F7xx Flip, SM-T/SM-X/SM-P tablets, the rest Galaxy phones.
+      if (model.startsWith("SM-F9")) return "galaxyfold";
+      if (model.startsWith("SM-F7")) return "galaxyflip";
+      if (tablet || model.startsWith("SM-T") || model.startsWith("SM-X") || model.startsWith("SM-P")) return "galaxytab";
+      return "galaxy";
+    }
+    return tablet ? "androidtablet" : "android";
+  }
+
+  /** "Google Pixel 8 Pro", "Samsung SM-S928U": shown when someone long-presses or hovers this phone. */
+  String myModel() {
+    String maker = android.os.Build.MANUFACTURER == null ? "" : android.os.Build.MANUFACTURER.trim();
+    String model = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.trim();
+    if (!maker.isEmpty()) maker = maker.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + maker.substring(1);
+    String s = model.toLowerCase(java.util.Locale.ROOT).startsWith(maker.toLowerCase(java.util.Locale.ROOT)) ? model : (maker + " " + model).trim();
+    s = s.replaceAll("[^\\p{L}\\p{N} (),.-]", "");
+    return s.length() > 40 ? s.substring(0, 40) : s;
+  }
+
   /** "tablet" on a big screen (600dp and up, the usual Android line), otherwise "phone". */
   String myForm() {
     return app.getResources().getConfiguration().smallestScreenWidthDp >= 600 ? "tablet" : "phone";

@@ -159,8 +159,15 @@ final class IncomingCard {
         running.add(a);
       }
     }
-    TextView face = Ui.text(c, Ui.emoji(t.peerKind), 28, Color.WHITE, false);
-    face.setGravity(Gravity.CENTER);
+    // The sender's device picture (a Mac Studio, a ThinkPad, a Pixel...) on a round tile.
+    FrameLayout face = new FrameLayout(c);
+    Beam.Peer sender = t.beam.peer(t.peerId);
+    if (sender == null) sender = new Beam.Peer(t.peerId, t.peerName, t.peerKind, null);
+    android.widget.ImageView pic = new android.widget.ImageView(c);
+    int res = Ui.deviceIcon(c, sender);
+    if (res != 0) pic.setImageResource(res);
+    pic.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+    face.addView(pic, new FrameLayout.LayoutParams((int) (disc * 0.78f), (int) (disc * 0.78f), Gravity.CENTER));
     GradientDrawable fg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[] { 0xFF2A3D63, 0xFF1F2C47 });
     fg.setShape(GradientDrawable.OVAL);
     fg.setStroke(Ui.dp(c, 1), t.paired ? 0xBF5CC8FF : 0x735CC8FF);

@@ -189,18 +189,51 @@ final class Ui {
     }
   }
 
-  /** The line icon for a device: by what it is (form) when it says, otherwise by its system (kind). */
-  static int deviceIcon(Context c, String kind, String form) {
-    if (form != null && java.util.Arrays.asList("phone", "tablet", "laptop", "desktop", "allinone", "mini", "studio", "tower").contains(form))
-      return c.getResources().getIdentifier("ic_d_" + form, "drawable", c.getPackageName());
-    String k = "web";
-    if (kind != null) switch (kind) {
-      case "android": case "iphone": k = "phone"; break;
-      case "mac": case "chromebook": k = "laptop"; break;
-      case "windows": k = "desktop"; break;
-      case "ipad": k = "tablet"; break;
+  /** The pictures we have (res/drawable-nodpi/dev_<look>.png); the same list as the web app and the server. */
+  static final java.util.List<String> LOOKS = java.util.Arrays.asList("macbook", "macbookpro", "macbookair", "imac", "macmini", "macstudio", "macpro", "iphone", "ipad",
+      "pixel", "galaxy", "galaxyfold", "galaxyflip", "android", "galaxytab", "androidtablet",
+      "thinkpad", "xps", "latitude", "alienware", "spectre", "elitebook", "omen", "yoga", "legion", "zenbookduo", "rog",
+      "surfacelaptop", "surfacelaptopstudio", "surfacepro", "razer", "framework", "galaxybook", "predator", "chromebook",
+      "gaminglaptop", "pclaptop", "pctower", "pcdesktop", "pcallinone", "minipc", "browser");
+
+  /** For devices that don't say their look (older versions): pick one from their system, shape and model name. */
+  static String lookFor(String kind, String form, String model) {
+    String m = model == null ? "" : model.toLowerCase(java.util.Locale.ROOT);
+    if (kind == null) kind = "";
+    if (form == null) form = "";
+    switch (kind) {
+      case "mac":
+        if (m.contains("macbook pro")) return "macbookpro";
+        if (m.contains("macbook air")) return "macbookair";
+        if (m.contains("macbook")) return "macbook";
+        if (m.startsWith("imac")) return "imac";
+        if (m.contains("mac mini")) return "macmini";
+        if (m.contains("mac studio")) return "macstudio";
+        if (m.contains("mac pro")) return "macpro";
+        switch (form) { case "allinone": return "imac"; case "mini": return "macmini"; case "studio": return "macstudio"; case "tower": return "macpro"; }
+        return "macbook";
+      case "iphone": return "iphone";
+      case "ipad": return "ipad";
+      case "chromebook": return "chromebook";
+      case "android": return "tablet".equals(form) ? "androidtablet" : "android";
     }
-    return c.getResources().getIdentifier("ic_d_" + k, "drawable", c.getPackageName());
+    switch (form) {
+      case "laptop": return "pclaptop";
+      case "tablet": return "windows".equals(kind) ? "surfacepro" : "androidtablet";
+      case "allinone": return "pcallinone";
+      case "mini": return "minipc";
+      case "tower": return "pctower";
+      case "desktop": return "pcdesktop";
+      case "phone": return "android";
+    }
+    return "windows".equals(kind) ? "pcdesktop" : "browser";
+  }
+
+  /** The picture for a device. */
+  static int deviceIcon(Context c, Beam.Peer p) {
+    String look = p.look != null && LOOKS.contains(p.look) ? p.look : lookFor(p.kind, p.form, p.model);
+    int res = c.getResources().getIdentifier("dev_" + look, "drawable", c.getPackageName());
+    return res != 0 ? res : c.getResources().getIdentifier("dev_browser", "drawable", c.getPackageName());
   }
 
   /** Lets long names like "NLA_Production_MAC_3" wrap at the underscores instead of mid-word. */
@@ -212,7 +245,12 @@ final class Ui {
   static LinearLayout offlineBubble(Context c, Beam.Peer p) {
     LinearLayout box = peerBubble(c, p, true, null, false);
     android.widget.FrameLayout circle = (android.widget.FrameLayout) box.getChildAt(0);
-    ((android.widget.ImageView) circle.getChildAt(0)).setImageTintList(android.content.res.ColorStateList.valueOf(DIM));
+    // Offline: the same picture, faded to grey.
+    android.graphics.ColorMatrix grey = new android.graphics.ColorMatrix();
+    grey.setSaturation(0.1f);
+    android.widget.ImageView img = (android.widget.ImageView) circle.getChildAt(0);
+    img.setColorFilter(new android.graphics.ColorMatrixColorFilter(grey));
+    img.setImageAlpha(170);
     return box;
   }
 
@@ -229,11 +267,10 @@ final class Ui {
     g.setStroke(note != null ? dp(c, 2.5f) : dp(c, 1), note != null ? ACCENT2 : LINE);
     circle.setBackground(g);
     android.widget.ImageView icon = new android.widget.ImageView(c);
-    int res = deviceIcon(c, p.kind, p.form);
+    int res = deviceIcon(c, p);
     if (res != 0) icon.setImageResource(res);
-    icon.setImageTintList(android.content.res.ColorStateList.valueOf(ACCENT2));
     icon.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
-    circle.addView(icon, new android.widget.FrameLayout.LayoutParams(dp(c, 28), dp(c, 28), Gravity.CENTER));
+    circle.addView(icon, new android.widget.FrameLayout.LayoutParams(dp(c, 52), dp(c, 52), Gravity.CENTER));
     box.addView(circle, lp(dp(c, 64), dp(c, 64)));
     // Long names wrap onto a second line (at underscores when there are some, up to three lines); press and hold to see the whole thing.
     TextView name = text(c, wrapFriendly(p.name), 13.5f, TEXT, false);
