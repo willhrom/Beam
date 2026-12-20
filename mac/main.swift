@@ -37,55 +37,89 @@ final class Updater {
     Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in self.tryApply() }
   }
 
-  func say(_ text: String) { app?.notify(tag: "update", title: "Beam", body: text, request: false) }
+  // A check the user asked for gets an on-screen answer (notifications may be turned off for Beam);
+  // background checks stay quiet unless an update is actually being installed.
+  var loudPending = false
+  func say(_ text: String, loud: Bool) {
+    guard loud else { return }
+    DispatchQueue.main.async {
+      NSApp.activate(ignoringOtherApps: true)
+      let a = NSAlert()
+      a.messageText = "Beam"
+      a.informativeText = text
+      a.runModal()
+    }
+  }
+
+  // Always ask GitHub fresh: a cached answer would hide a new release.
+  let session: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    c.timeoutIntervalForRequest = 30
+    c.timeoutIntervalForResource = 15 * 60
+    return URLSession(configuration: c)
+  }()
 
   func check(loud: Bool) {
-    guard !checking, !repo.hasPrefix("__"),
-          let url = URL(string: "https://github.com/\(repo)/releases/download/mac/mac.json") else { return }
+    if checking { if loud { loudPending = true; say("Already checking for updates.", loud: true) }; return }
+    guard !repo.hasPrefix("__"),
+          let url = URL(string: "https://github.com/\(repo)/releases/download/mac/mac.json") else {
+      say("This copy of Beam wasn't built with an update address.", loud: loud); return
+    }
     checking = true
-    URLSession.shared.dataTask(with: url) { data, _, _ in
+    session.dataTask(with: url) { data, response, error in
       DispatchQueue.main.async {
-        defer { self.checking = false }
-        guard let data = data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard error == nil, status == 200, let data = data,
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = j["version"] as? Int, let zip = (j["url"] as? String).flatMap(URL.init(string:)),
               let sha = (j["sha256"] as? String)?.lowercased() else {
-          if loud { self.say("Couldn't check for updates right now.") }
+          self.checking = false
+          let why = error != nil ? "Couldn't reach GitHub." : status != 200 ? "GitHub answered \(status)." : "The update information was unreadable."
+          self.say("Couldn't check for updates right now. \(why)", loud: loud)
           return
         }
         if version <= Updater.current || version <= self.readyVersion {
-          if loud { self.say(version <= Updater.current ? "Beam is up to date." : "An update is ready and will install shortly.") }
+          self.checking = false
+          self.say(version <= Updater.current ? "Beam is up to date (version 1.0.\(Updater.current))." : "An update is ready and will install shortly.", loud: loud)
           return
         }
-        self.download(zip, sha: sha, version: version, loud: loud)
+        self.download(zip, sha: sha, version: version, loud: loud)   // keeps `checking` on until it finishes
       }
     }.resume()
   }
 
   func download(_ zip: URL, sha: String, version: Int, loud: Bool) {
-    checking = true
-    URLSession.shared.downloadTask(with: zip) { file, _, _ in
-      defer { DispatchQueue.main.async { self.checking = false } }
-      guard let file = file, let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return }
+    if loud { say("Downloading version 1.0.\(version)…", loud: true) }
+    session.downloadTask(with: zip) { file, response, _ in
+      let fail: (String) -> Void = { why in
+        DispatchQueue.main.async { self.checking = false; self.say("Couldn't download the update: \(why) It'll try again later.", loud: loud) }
+      }
+      guard let file = file, (response as? HTTPURLResponse)?.statusCode == 200,
+            let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return fail("the download didn't finish.") }
       let got = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-      guard got == sha else { DispatchQueue.main.async { if loud { self.say("The update download was damaged. It'll try again later.") } }; return }
+      guard got == sha else { return fail("the file was damaged.") }
       // Unpack next to the installed app (same disk), so the swap is a simple rename.
       let fm = FileManager.default
       let installed = Bundle.main.bundleURL
-      guard let work = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: installed, create: true) else { return }
+      guard let work = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: installed, create: true) else {
+        return fail("there's no room to unpack it next to Beam.")
+      }
       let zipCopy = work.appendingPathComponent("Beam-mac.zip")
       try? fm.removeItem(at: zipCopy)
-      guard (try? fm.copyItem(at: file, to: zipCopy)) != nil else { return }
+      guard (try? fm.copyItem(at: file, to: zipCopy)) != nil else { return fail("it couldn't be saved.") }
       let p = Process()
       p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
       p.arguments = ["-x", "-k", zipCopy.path, work.path]
-      guard (try? p.run()) != nil else { return }
+      guard (try? p.run()) != nil else { return fail("it couldn't be unpacked.") }
       p.waitUntilExit()
       let newApp = work.appendingPathComponent("Beam.app")
-      guard p.terminationStatus == 0, fm.fileExists(atPath: newApp.path) else { return }
+      guard p.terminationStatus == 0, fm.fileExists(atPath: newApp.path) else { return fail("it couldn't be unpacked.") }
       DispatchQueue.main.async {
+        self.checking = false
         self.ready = newApp
         self.readyVersion = version
-        if loud { self.say("Updating to version 1.0.\(version)…") }
+        self.loudPending = self.loudPending || loud
         self.tryApply()
       }
     }.resume()
@@ -93,17 +127,25 @@ final class Updater {
 
   /// Swap in the new version once nothing is being sent or received, then relaunch.
   func tryApply() {
-    guard let newApp = ready, let app = app, !app.busy else { return }
+    guard let newApp = ready, let app = app else { return }
+    if app.busy {
+      if loudPending { loudPending = false; say("The update is downloaded and will install as soon as the current transfer finishes.", loud: true) }
+      return
+    }
     let installed = Bundle.main.bundleURL
+    let loud = loudPending
     guard FileManager.default.isWritableFile(atPath: installed.deletingLastPathComponent().path) else {
-      ready = nil
-      say("Move Beam to your Applications folder so it can update itself.")
+      ready = nil; readyVersion = 0; loudPending = false
+      // Always worth saying: without this the Mac would silently never update.
+      app.notify(tag: "update", title: "Beam", body: "Move Beam to your Applications folder so it can update itself.", request: false)
+      say("Beam can't update itself where it is now. Move Beam to your Applications folder, open it from there, and check again.", loud: loud)
       return
     }
     do {
       _ = try FileManager.default.replaceItemAt(installed, withItemAt: newApp)
     } catch {
-      ready = nil
+      ready = nil; readyVersion = 0; loudPending = false
+      say("Couldn't install the update: \(error.localizedDescription)", loud: loud)
       return
     }
     ready = nil
@@ -733,7 +775,6 @@ final class RequestCards: NSObject {
     }
   }
 
-  func closeAll() { for c in cards.map({ $0.tag }) { close(c) } }
 }
 
 /// Drop folders: watches chosen folders and hands newly saved files to the page, which sends them to

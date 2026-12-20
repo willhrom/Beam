@@ -25,6 +25,20 @@ namespace Beam
 {
     static class Program
     {
+        /// <summary>Unexpected errors go to %LOCALAPPDATA%\Beam\errors.log (kept small) instead of closing Beam.</summary>
+        internal static void CrashLog(string kind, Exception e)
+        {
+            try
+            {
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam");
+                Directory.CreateDirectory(dir);
+                var log = Path.Combine(dir, "errors.log");
+                if (File.Exists(log) && new FileInfo(log).Length > 256 * 1024) File.Delete(log);
+                File.AppendAllText(log, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [{kind}] {e}{Environment.NewLine}{Environment.NewLine}");
+            }
+            catch { }
+        }
+
         public const string Server = "__BEAM_URL__";
         public const string Repo = "__REPO__";
 
@@ -80,6 +94,11 @@ namespace Beam
                 return;
             }
 
+            // An unexpected error in one place shouldn't take the whole tray app down: note it and carry on.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (_, ev) => CrashLog("ui", ev.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (_, ev) => CrashLog("fatal", ev.ExceptionObject as Exception);
+            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, ev) => { CrashLog("task", ev.Exception); ev.SetObserved(); };
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -474,7 +493,9 @@ namespace Beam
         async void AddToShareMenu(bool askPermission)
         {
             shareItem.Enabled = false;
-            string error = await ShareMenu.Register(askPermission);
+            string error;
+            try { error = await ShareMenu.Register(askPermission); }
+            catch (Exception e) { Program.CrashLog("share", e); error = e.Message; }
             shareItem.Enabled = true;
             shareItem.Visible = ShareMenu.State() == ShareMenu.Status.Missing;
             if (ShareMenu.NeedsRepair) { OfferRepair(); return; }
@@ -501,7 +522,9 @@ namespace Beam
         async void RepairShareMenu()
         {
             repairItem.Enabled = false;
-            string error = await ShareMenu.Repair();
+            string error;
+            try { error = await ShareMenu.Repair(); }
+            catch (Exception e) { Program.CrashLog("repair", e); error = e.Message; }
             repairItem.Enabled = true;
             var state = ShareMenu.State();
             shareItem.Visible = state == ShareMenu.Status.Missing;

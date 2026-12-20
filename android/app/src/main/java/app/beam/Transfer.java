@@ -83,7 +83,6 @@ final class Transfer {
   String reason, offerSdp;
   int gen;
   Route offeredOn; // incoming: the direct route the offer arrived on (accepting uses it)
-  final long created = System.currentTimeMillis();
 
   volatile Route route;
   private Route pumpRoute;

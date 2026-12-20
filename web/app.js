@@ -15,7 +15,8 @@ if (nativeKind) document.body.classList.add("native-" + nativeKind);
 
 // ---------- small utils ----------
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+// Messages from the server or another device: anything that isn't a JSON object is ignored, not thrown.
+const parseMsg = (s) => { try { const m = JSON.parse(s); return m && typeof m === "object" ? m : null; } catch { return null; } };
 const b64 = (buf) => {
   const u = new Uint8Array(buf);
   let s = "";
@@ -47,7 +48,6 @@ function leave(el, frames, ms = 200) {
     { duration: ms, easing: "cubic-bezier(.4, 0, 1, 1)", fill: "forwards" }).onfinish = () => el.remove();
 }
 const fmtSize = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // A received file's name, made safe: no folders, no characters Windows can't use, no invisible
 // direction/zero-width characters (which can disguise "evil.exe" as "evil-exe.png"), and not a Windows
 // device name like CON or NUL.
@@ -262,7 +262,7 @@ function connect(force) {
   S.replaced = false;
   const url = location.origin.replace(/^http/, "ws") + "/ws";
   const sock = (ws = new WebSocket(url));
-  sock.onmessage = (e) => { if (sock === ws && e.data !== "pong") onServer(JSON.parse(e.data)).catch((err) => console.error(err)); };
+  sock.onmessage = (e) => { if (sock !== ws || e.data === "pong") return; const m = parseMsg(e.data); if (m) onServer(m).catch((err) => console.error(err)); };
   sock.onclose = (e) => {
     if (sock !== ws) return; // an old connection closing: nothing to do with the current one
     S.online = false;
@@ -593,7 +593,8 @@ async function connectOut(t, mode) {
   dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
   dc.onmessage = (e) => {
     if (!live() || typeof e.data !== "string") return;
-    const m = JSON.parse(e.data);
+    const m = parseMsg(e.data);
+    if (!m) return;
     if (m.t === "from") {
       if (t.pumping === gen) return; // one sender loop per connection
       t.pumping = gen;
@@ -1069,7 +1070,8 @@ function setupReceive(t, dc, gen) {
   dc.onmessage = (e) => {
     if (!live()) return;
     if (typeof e.data === "string") {
-      const m = JSON.parse(e.data);
+      const m = parseMsg(e.data);
+      if (!m) return;
       if (m.t === "ready") { if (!started) sendFrom(); return; }
       if (m.t === "file") {
         started = true;

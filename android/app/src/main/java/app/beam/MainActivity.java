@@ -38,7 +38,6 @@ public class MainActivity extends Activity implements Beam.Listener {
   private TextView offlineHead;
   private GridLayout offlineGrid;
   private LinearLayout transfers;
-  private String peersKey = "";
   // Views kept between redraws, so animations aren't cut short and progress updates are cheap.
   private final java.util.Map<String, LinearLayout> bubbles = new java.util.HashMap<>();
   private final java.util.Map<String, String> bubbleKeys = new java.util.HashMap<>();
@@ -622,11 +621,6 @@ public class MainActivity extends Activity implements Beam.Listener {
       if (more > 0) c.addView(Ui.text(this, "and " + more + " more file" + (more == 1 ? "" : "s"), 13, Ui.DIM, false), Ui.margins(this, -1, -2, 0, 8, 0, 0));
     }
     return c;
-  }
-
-  private static boolean hasFiles(Transfer t) {
-    for (Transfer.Item i : t.items) if (!i.text) return true;
-    return false;
   }
 
   private static String stateText(String s) {
