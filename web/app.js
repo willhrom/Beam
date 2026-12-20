@@ -2678,7 +2678,7 @@ function toast(msg) {
   d.className = "toast";
   d.textContent = msg;
   document.body.appendChild(d);
-  setTimeout(() => leave(d, [{ opacity: 1, transform: "translateX(-50%)" }, { opacity: 0, transform: "translate(-50%, -8px) scale(.96)" }], 220), 2400);
+  setTimeout(() => leave(d, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-8px) scale(.96)" }], 220), 2400);
 }
 
 // ----- sheets -----

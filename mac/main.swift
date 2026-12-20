@@ -9,6 +9,14 @@ import CryptoKit
 import IOKit
 import IOKit.ps
 
+// Hand-made layers draw at 1x unless told otherwise, which looks soft on Retina screens and
+// blurs further while a ring grows. Draw them at the sharpest screen's density, with headroom
+// for how far the layer is scaled up when it animates.
+func sharpen(_ layer: CALayer, grows: CGFloat = 1) {
+  let density = NSScreen.screens.map { $0.backingScaleFactor }.max() ?? 2
+  layer.contentsScale = density * max(1, grows)
+}
+
 let serverURL = URL(string: "__BEAM_URL__")!
 let repo = "__REPO__"
 
@@ -168,6 +176,7 @@ final class ProgressPopup {
     halo.lineWidth = 1.6
     halo.strokeColor = blue.cgColor
     halo.opacity = 0
+    sharpen(halo, grows: 1.45)
     haloView.layer?.addSublayer(halo)
 
     badge.frame = NSRect(x: 14, y: 30, width: 34, height: 34)   // centre (31, 47), the same as the halo's
@@ -175,6 +184,7 @@ final class ProgressPopup {
     disc.frame = badge.bounds
     disc.path = CGPath(ellipseIn: badge.bounds, transform: nil)
     disc.fillColor = blue.cgColor
+    sharpen(disc)
     badge.layer?.addSublayer(disc)
     icon.frame = badge.bounds.insetBy(dx: 7, dy: 7)
     icon.imageScaling = .scaleProportionallyDown
@@ -208,6 +218,7 @@ final class ProgressPopup {
     shine.endPoint = CGPoint(x: 1, y: 0.5)
     shine.frame = CGRect(x: -46, y: 0, width: 46, height: 4)
     fill.addSublayer(shine)
+    sharpen(fill); sharpen(shine)
     barView.layer?.addSublayer(fill)
 
     let parts: [NSView] = [haloView, badge, title, percent, detail, barView]
@@ -530,6 +541,7 @@ final class RequestCards: NSObject {
     g.colors = [blue.withAlphaComponent(0.14).cgColor, NSColor.clear.cgColor]
     g.startPoint = CGPoint(x: 0, y: 1)
     g.endPoint = CGPoint(x: 0.7, y: 0.2)
+    sharpen(g)
     wash.layer?.addSublayer(g)
     v.addSubview(wash)
 
@@ -566,6 +578,7 @@ final class RequestCards: NSObject {
         group.beginTime = CACurrentMediaTime() + 0.5 + Double(i) * 1.2
         group.fillMode = .backwards
         wave.add(group, forKey: "wave")
+        sharpen(wave, grows: 1.6)
         who.layer?.addSublayer(wave)
       }
     }
@@ -577,6 +590,7 @@ final class RequestCards: NSObject {
     discLayer.endPoint = CGPoint(x: 1, y: 0)
     discLayer.borderWidth = 1
     discLayer.borderColor = NSColor(white: 1, alpha: 0.28).cgColor
+    sharpen(discLayer)
     who.layer?.addSublayer(discLayer)
     let devIcon = NSImageView(frame: NSRect(x: local.minX + 11, y: local.minY + 11, width: d - 22, height: d - 22))
     devIcon.image = NSImage(systemSymbolName: Self.deviceSymbol((info["device"] as? String) ?? ""), accessibilityDescription: nil)
