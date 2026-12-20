@@ -9,4 +9,15 @@ permission.
 Viewing this repository on GitHub does not grant any rights beyond those
 required by GitHub's Terms of Service.
 
+Third-party components keep their own licenses, which are not changed by
+this notice:
+  - web/qrcode.js: QR Code Generator by Kazuhiko Arase, MIT License
+    (notice kept at the top of the file)
+  - web/fonts and docs/fonts: Instrument Sans, SIL Open Font License 1.1
+    (LICENSE-instrument-sans.txt next to the font)
+  - Libraries downloaded at build time and bundled into the apps, under
+    their own licenses: OkHttp (Apache 2.0), WebRTC for Android (BSD),
+    Google Play services Nearby (Google's terms), Microsoft WebView2
+    (Microsoft's license), Windows Community Toolkit Notifications (MIT).
+
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
