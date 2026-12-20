@@ -590,3 +590,12 @@ button.set-who:focus-visible { outline: 2px solid var(--signal); outline-offset:
 .rc-grid code { display: block; text-align: center; padding: 9px 6px; background: var(--night); border: 1px dashed #3a4a6b; border-radius: 9px; font: 600 14.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .06em; -webkit-user-select: text; user-select: text; }
 .code.tfa-key { font-size: 16px; letter-spacing: .06em; padding: 12px 8px; word-spacing: .2em; overflow-wrap: normal; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .sheet .alert.tfa-err { margin: 12px 0 0; padding: 10px 12px; background: rgba(255, 123, 123, .09); border: 1px solid rgba(255, 123, 123, .35); border-radius: 10px; color: #ffb9b9; font-size: 13.5px; }
+
+/* Device pictures (from /icons) */
+img.dev { display: block; object-fit: contain; pointer-events: none; -webkit-user-drag: none; user-select: none; }
+.avatar > img.dev { width: 54px; height: 54px; }
+.peer.offline .avatar > img.dev { filter: grayscale(.9); opacity: .65; }
+.ask-avatar > img.dev { width: 52px; height: 52px; position: relative; z-index: 1; }
+.card .ico.dev img.dev { width: 28px; height: 28px; }
+.card .nav .ico.dev { background: transparent; }
+.list .item.pick > span > img.dev { width: 30px; height: 30px; flex: none; }

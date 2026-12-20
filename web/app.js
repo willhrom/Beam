@@ -202,6 +202,8 @@ const shortId = (id) => (id.slice(0, 4) + "-" + id.slice(4, 8)).toUpperCase();
 // ---------- state ----------
 const kind = guessKind();
 const form = guessForm();
+const myModel = native && typeof window.beamModel === "string" ? window.beamModel.slice(0, 40) : "";
+const myLook = lookFor(kind, form, native && typeof window.beamMaker === "string" ? window.beamMaker : "", myModel);
 // Opened from a guest QR code / link: no account, just send to the device that made it.
 const GUEST = new URLSearchParams(location.search).get("g") || null;
 if (GUEST) document.documentElement.classList.add("guest-mode");
@@ -291,7 +293,7 @@ async function onServer(m) {
         S.serverVersion = m.v;
       }
       if (GUEST) { wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: store.get("guestName", "") || "Guest", kind, guest: GUEST }); break; }
-      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, form, model: native && typeof window.beamModel === "string" ? window.beamModel.slice(0, 40) : undefined, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
+      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, form, look: myLook, model: myModel || undefined, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
       break;
     case "welcome":
       if (m.id !== Id.id) console.warn("server id mismatch");
@@ -1260,7 +1262,7 @@ function syncPickDevice() {
   const devs = byFavorite(S.peers).filter((p) => p.mine && (p.kind === "mac" || p.kind === "windows"));
   settingsPage("Sync with…", `
     <p>Pick your other computer. Then choose the folder on this one to keep in sync.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-sto="${p.id}"><i class="ico dev">${iconFor(p.kind, p.form)}</i><span>${esc(p.name)}<small>My device</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-sto="${p.id}"><i class="ico dev">${devIcon(p)}</i><span>${esc(p.name)}<small>My device</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No other computer online</b><small>Open the Beam app on your other Mac or PC (signed in as you), then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; syncSheet(); };
@@ -1381,7 +1383,7 @@ function dropPickDevice() {
   const devs = byFavorite(S.peers).concat(S.offline || []);
   settingsPage("Send new files to…", `
     <p>Pick the device. Next, choose the folder on this ${nativeKind === "windows" ? "PC" : "Mac"} to watch.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${iconFor(p.kind, p.form)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${devIcon(p)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No devices yet</b><small>Open Beam on the device you want files sent to, then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; dropFoldersSheet(); };
@@ -1978,10 +1980,64 @@ const ICONS = {
   text: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M5 4v3h5.5v12h3V7H19V4z"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/></svg>',
 };
-// The icon follows what the device is (form) when it says; older apps only say their system (kind).
-const FORMS = ["phone", "tablet", "laptop", "desktop", "allinone", "mini", "studio", "tower"];
-const iconFor = (k, f) => (FORMS.includes(f) ? ICONS[f] : null) || ({ android: ICONS.phone, iphone: ICONS.phone, mac: ICONS.laptop, windows: ICONS.desktop, chromebook: ICONS.laptop, ipad: ICONS.tablet })[k] || ICONS.globe;
-const formOf = (id) => (S.peers.concat(S.offline || []).find((p) => p.id === id) || {}).form;
+// ----- device pictures -----
+// Every device gets a picture from /icons: the exact look when we know it (a Mac Studio, a ThinkPad,
+// a Pixel), otherwise one for its kind of device. Devices work out their own look and tell the server.
+const LOOKS = ["macbook", "macbookpro", "macbookair", "imac", "macmini", "macstudio", "macpro", "iphone", "ipad",
+  "pixel", "galaxy", "galaxyfold", "galaxyflip", "android", "galaxytab", "androidtablet",
+  "thinkpad", "xps", "latitude", "alienware", "spectre", "elitebook", "omen", "yoga", "legion", "zenbookduo", "rog",
+  "surfacelaptop", "surfacelaptopstudio", "surfacepro", "razer", "framework", "galaxybook", "predator", "chromebook",
+  "gaminglaptop", "pclaptop", "pctower", "pcdesktop", "pcallinone", "minipc", "browser"];
+/** The picture for a device, from what it is (kind/form) and, when known, who made it and its model name. */
+function lookFor(kind, form, maker, model) {
+  const m = String(model || "").toLowerCase(), mk = String(maker || "").toLowerCase();
+  const has = (...w) => w.some((x) => m.includes(x));
+  if (kind === "mac") {
+    if (has("macbook pro")) return "macbookpro";
+    if (has("macbook air")) return "macbookair";
+    if (has("macbook")) return "macbook";
+    if (m.startsWith("imac")) return "imac";
+    if (has("mac mini")) return "macmini";
+    if (has("mac studio")) return "macstudio";
+    if (has("mac pro")) return "macpro";
+    return { allinone: "imac", mini: "macmini", studio: "macstudio", tower: "macpro" }[form] || "macbook";
+  }
+  if (kind === "iphone") return "iphone";
+  if (kind === "ipad") return "ipad";
+  if (kind === "chromebook") return "chromebook";
+  if (kind === "android") return form === "tablet" ? "androidtablet" : "android";
+  if (kind === "windows") {
+    if (has("surface laptop studio")) return "surfacelaptopstudio";
+    if (has("surface laptop")) return "surfacelaptop";
+    if (has("surface pro", "surface go", "surface book")) return "surfacepro";
+    if (has("thinkpad")) return "thinkpad";
+    if (has("legion")) return "legion";
+    if (has("yoga")) return "yoga";
+    if (has("alienware") || mk.includes("alienware")) return "alienware";
+    if (has("xps")) return "xps";
+    if (has("latitude", "precision") && form !== "tower" && form !== "desktop") return "latitude";
+    if (has("spectre")) return "spectre";
+    if (has("elitebook", "probook", "zbook") && form === "laptop") return "elitebook";
+    if (has("omen", "victus")) return form === "laptop" ? "omen" : "pctower";
+    if (has("zenbook duo")) return "zenbookduo";
+    if (has("rog ", "rog-", "zephyrus", "strix", "tuf gaming")) return form === "laptop" ? "rog" : "pctower";
+    if (mk.includes("razer")) return "razer";
+    if (mk.includes("framework")) return "framework";
+    if (has("galaxy book") || (mk.includes("samsung") && form === "laptop")) return "galaxybook";
+    if (has("predator", "helios", "nitro")) return form === "laptop" ? "predator" : "pctower";
+    if (mk.includes("micro-star") || mk === "msi") return form === "laptop" ? "gaminglaptop" : "pctower";
+  }
+  return { laptop: "pclaptop", tablet: kind === "windows" ? "surfacepro" : "androidtablet", allinone: "pcallinone", mini: "minipc",
+    tower: "pctower", desktop: "pcdesktop", phone: "android", studio: "macstudio" }[form] || (kind === "windows" ? "pcdesktop" : "browser");
+}
+/** A device's picture as an <img>. Takes a peer (or anything with kind/form/look/model). */
+function devIcon(p) {
+  p = (p && p.id && peerById(p.id)) || p || {};
+  const look = LOOKS.includes(p.look) ? p.look : lookFor(p.kind, p.form, null, p.model);
+  return `<img class="dev" src="/icons/${look}.svg" alt="" draggable="false">`;
+}
+const peerById = (id) => S.peers.concat(S.offline || []).find((x) => x.id === id);
+const formOf = (id) => (peerById(id) || {}).form;
 
 function render() {
   document.body.classList.toggle("offline", !S.online);
@@ -2004,7 +2060,7 @@ function render() {
     const fav = isFav(p.id);
     const off = !!p.offline;
     const lookalike = !paired && myNames.has(looks(p.name));
-    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind, p.form)}${RING}</div>
+    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${devIcon(p)}${RING}</div>
       <div class="name">${esc(p.name)}</div><div class="tag ${off ? "" : paired ? "paired" : lookalike ? "warn" : ""}">${off ? "Offline" : paired ? "My device" : lookalike ? "Not your device" : p.kind === "guest" ? "Guest" : "Paired"}</div>`;
     if (!el) {
       el = document.createElement("button");
@@ -2073,7 +2129,7 @@ function pendingLabel() {
 function showRecipients(files, text, title) {
   S.pending = { files, text: text || null };
   render();
-  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${iconFor(p.kind, p.form)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
+  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${devIcon(p)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
     || '<div class="item"><span class="sub">Looking for devices… Open Beam on the other device.</span></div>';
   openSheet(`<h2>${esc(title || "Send " + pendingLabel())}</h2>
     <p>${files.length ? fmtSize(files.reduce((a, f) => a + f.size, 0)) + ". " : ""}Pick one device or several.</p>
@@ -2760,7 +2816,7 @@ function promptIncoming(t) {
   const meta = [t.total ? fmtSize(t.total) : "", one ? FILE_KINDS[kind].label : kind === "folder" ? t.items.length + (t.items.length === 1 ? " file" : " files") : ""].filter(Boolean).join(" · ");
   openSheet(`<div class="ask">
     <div class="ask-from">
-      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${iconFor(t.peer.kind, formOf(t.peer.id))}</div>
+      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${devIcon(t.peer)}</div>
       <h2>${esc(t.peer.name)}</h2>
       <p class="ask-sub">wants to send you</p>
     </div>

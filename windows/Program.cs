@@ -180,6 +180,16 @@ namespace Beam
             return HasBattery() ? "laptop" : "desktop"; // unknown case type (e.g. a virtual machine)
         }
 
+        /// The maker ("LENOVO", "Dell Inc.", "Razer"...), or "" when the firmware only has a placeholder.
+        public static string Maker()
+        {
+            Load();
+            var junk = new[] { "system manufacturer", "to be filled by o.e.m.", "default string", "o.e.m.", "" };
+            if (junk.Any(j => maker.Equals(j, StringComparison.OrdinalIgnoreCase))) return "";
+            var clean = new string(maker.Where(ch => char.IsLetterOrDigit(ch) || " (),.-".IndexOf(ch) >= 0).ToArray()).Trim();
+            return clean.Length > 40 ? clean.Substring(0, 40) : clean;
+        }
+
         /// The model name, or "" when the firmware only has a placeholder.
         public static string Model()
         {
@@ -351,7 +361,7 @@ namespace Beam
             var core = web.CoreWebView2;
             // Tell the page what this PC is (laptop or desktop) before any of its code runs,
             // so other devices show the right icon.
-            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = " + JsonSerializer.Serialize(Machine.Form()) + "; window.beamModel = " + JsonSerializer.Serialize(Machine.Model()) + ";"); } catch { }
+            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = " + JsonSerializer.Serialize(Machine.Form()) + "; window.beamModel = " + JsonSerializer.Serialize(Machine.Model()) + "; window.beamMaker = " + JsonSerializer.Serialize(Machine.Maker()) + ";"); } catch { }
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
