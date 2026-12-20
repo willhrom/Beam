@@ -239,6 +239,7 @@ namespace Beam
         readonly Updater updater;
         readonly ToolStripMenuItem updateItem = new ToolStripMenuItem("Check for updates");
         readonly ToolStripMenuItem shareItem = new ToolStripMenuItem("Add Beam to the Share and right-click menus") { Visible = false };
+        readonly ToolStripMenuItem repairItem = new ToolStripMenuItem("Repair Share menu") { Visible = false };
         CoreWebView2Environment env;
         readonly List<string> shareQueue = new();
         System.Windows.Forms.Timer shareTimer;
@@ -300,6 +301,8 @@ namespace Beam
             menu.Items.Add(updateItem);
             shareItem.Click += (s, e) => AddToShareMenu(true);
             menu.Items.Add(shareItem);
+            repairItem.Click += (s, e) => RepairShareMenu();
+            menu.Items.Add(repairItem);
             menu.Items.Add(new ToolStripMenuItem("Version 1.0." + Updater.Current) { Enabled = false });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit Beam", null, (s, e) => Quit());
@@ -422,8 +425,17 @@ namespace Beam
             ShareMenu.PlaceIcons(); // also repairs the icons for copies registered before they were placed
             var state = ShareMenu.State();
             shareItem.Visible = state == ShareMenu.Status.Missing;
+            repairItem.Visible = state != ShareMenu.Status.Missing;
             if (state == ShareMenu.Status.Current) return;
-            if (state == ShareMenu.Status.Outdated) { AddToShareMenu(false); return; } // already trusted: update quietly
+            if (state == ShareMenu.Status.Outdated)
+            {
+                using var rk = Registry.CurrentUser.CreateSubKey(@"Software\Beam");
+                // We already asked Windows for this version and Beam has restarted since, but it's still not in
+                // place: Windows is stuck on an older copy. Repair rather than piling another update on top.
+                if ((rk.GetValue("shareRequested") as string) == ShareMenu.PackageVersionText) { OfferRepair(); return; }
+                AddToShareMenu(false); // already trusted: update quietly
+                return;
+            }
             using var k = Registry.CurrentUser.CreateSubKey(@"Software\Beam");
             if (k.GetValue("shareMenuAsked") != null) return;
             k.SetValue("shareMenuAsked", 1);
@@ -440,9 +452,38 @@ namespace Beam
             string error = await ShareMenu.Register(askPermission);
             shareItem.Enabled = true;
             shareItem.Visible = ShareMenu.State() == ShareMenu.Status.Missing;
+            if (ShareMenu.NeedsRepair) { OfferRepair(); return; }
             if (!askPermission) return;
             if (error == null) Balloon("Beam is in the Share menu", "In Photos or File Explorer, choose Share, then Beam. \"Send with Beam\" joins the right-click menu the next time Beam starts.");
             else Balloon("Couldn't add Beam to the Share menu", error);
+        }
+
+        /// Windows is stuck on an old copy of the Share package. Ask once per version (it needs admin), and keep
+        /// "Repair Share menu" in the tray menu for later.
+        void OfferRepair()
+        {
+            repairItem.Visible = true;
+            using var k = Registry.CurrentUser.CreateSubKey(@"Software\Beam");
+            if ((k.GetValue("shareRepairAsked") as string) == ShareMenu.PackageVersionText) return;
+            k.SetValue("shareRepairAsked", ShareMenu.PackageVersionText);
+            ShowMain();
+            var answer = MessageBox.Show(this,
+                "Beam's Share menu needs a quick repair.\n\nWindows is holding on to an old, half-installed copy of it, which stops the newest one from installing. Beam can clear it out and set the Share menu up fresh.\n\nWindows will ask for permission once.",
+                "Beam", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (answer == DialogResult.Yes) RepairShareMenu();
+        }
+
+        async void RepairShareMenu()
+        {
+            repairItem.Enabled = false;
+            string error = await ShareMenu.Repair();
+            repairItem.Enabled = true;
+            var state = ShareMenu.State();
+            shareItem.Visible = state == ShareMenu.Status.Missing;
+            if (error == null && state == ShareMenu.Status.Current)
+                Balloon("Share menu repaired", "Beam is back in the Share and right-click menus.");
+            else
+                Balloon("Couldn't finish the repair", (error ?? "The Share menu will finish setting up the next time Beam starts.") + " You can try again from the Beam icon in the tray.");
         }
 
         // ---------- "Send with Beam" from File Explorer ----------
@@ -1485,6 +1526,7 @@ namespace Beam
     {
         const string PackageName = "Beam.Share", Publisher = "CN=Beam Share";
         const string PackageVersion = "1.0.4.0"; // keep in step with identity/AppxManifest.xml
+        public static string PackageVersionText => PackageVersion;
         public enum Status { Missing, Outdated, Current }
 
         static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam", "identity");
@@ -1558,7 +1600,10 @@ namespace Beam
         }
 
         /// <returns>null when Beam is in the Share menu, otherwise what went wrong.</returns>
-        public static async Task<string> Register(bool askPermission)
+        /// <summary>Set when Windows refused because an old copy of the package is stuck; Repair() fixes it.</summary>
+        public static bool NeedsRepair;
+
+        public static async Task<string> Register(bool askPermission, bool defer = true)
         {
             try
             {
@@ -1595,18 +1640,69 @@ namespace Beam
                 {
                     ExternalLocationUri = new Uri(Installer.Dir + Path.DirectorySeparatorChar),
                     // Beam itself is running with this identity: finish the update when it next restarts.
-                    DeferRegistrationWhenPackagesAreInUse = true,
+                    DeferRegistrationWhenPackagesAreInUse = defer,
                     // Replace whatever version is there (older, newer or half-installed) instead of refusing
                     // with "a higher version of the package is already installed".
                     ForceUpdateFromAnyVersion = true,
                 };
                 var result = await new PackageManager().AddPackageByUriAsync(new Uri(msixPath), options);
-                return result.IsRegistered || result.ExtendedErrorCode == null ? null : "Windows said: " + (result.ErrorText ?? "unknown error");
+                if (result.IsRegistered || result.ExtendedErrorCode == null)
+                {
+                    // Remember what we asked for. If it was deferred and still isn't in place after Beam restarts,
+                    // Windows is stuck on an older copy, and Beam repairs it instead of piling another update on top.
+                    using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Beam");
+                    k.SetValue("shareRequested", PackageVersion);
+                    return null;
+                }
+                // 0x80073D06: "a higher version is already installed", from a half-finished older update.
+                if ((uint)result.ExtendedErrorCode.HResult == 0x80073D06) NeedsRepair = true;
+                return "Windows said: " + (result.ErrorText ?? "unknown error");
             }
             catch (Exception e)
             {
                 return e.Message;
             }
+        }
+
+        /// <summary>
+        /// Clears every copy of Beam's Share package Windows has (registered, staged or stuck half-way, for any
+        /// user on this PC) and installs the current one fresh. Removing other users' copies needs admin, so
+        /// Windows asks for permission once. This is the fix for "a higher version is already installed".
+        /// </summary>
+        public static async Task<string> Repair()
+        {
+            try
+            {
+                var p0 = Registered();
+                var publisherId = p0?.Id.PublisherId ?? "af6r1gf5kzyv8";
+                // Old versions by name too: a stuck staged copy doesn't always show up in the list.
+                var names = string.Join(",", Enumerable.Range(0, 40).Select(i => $"'Beam.Share_1.0.{i}.0_neutral__{publisherId}'"));
+                var script =
+                    "$ErrorActionPreference = 'SilentlyContinue'\n" +
+                    "Get-AppxPackage -AllUsers -Name 'Beam.Share' | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -AllUsers }\n" +
+                    $"foreach ($n in @({names})) {{ Remove-AppxPackage -Package $n -AllUsers }}\n";
+                var ps1 = Path.Combine(Dir, "repair-share.ps1");
+                Directory.CreateDirectory(Dir);
+                File.WriteAllText(ps1, script);
+                bool ran = await Task.Run(() =>
+                {
+                    try
+                    {
+                        using var p = Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -File \"{ps1}\"")
+                        { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
+                        p.WaitForExit();
+                        return true;
+                    }
+                    catch { return false; } // permission declined
+                });
+                try { File.Delete(ps1); } catch { }
+                if (!ran) return "Windows didn't give permission, so the Share menu wasn't repaired.";
+                NeedsRepair = false;
+                // Nothing of ours is registered now, so install directly (no deferring, nothing to stack on).
+                var err = await Register(false, defer: false);
+                return err;
+            }
+            catch (Exception e) { return e.Message; }
         }
 
         /// <summary>If Beam was opened from the Share window, returns what was shared (and tells Windows it's handled).</summary>
