@@ -127,6 +127,8 @@ public class MainActivity extends Activity implements Beam.Listener {
 
   @Override protected void onDestroy() {
     if (signInDialog != null) { signInDialog.dismiss(); signInDialog = null; }
+    if (incomingDialog != null) { incomingDialog.dismiss(); incomingDialog = null; }
+    beam.main.removeCallbacks(idleCheck);
     for (android.animation.ValueAnimator ra : radarAnims) ra.cancel();
     if (pulseAnim != null) pulseAnim.cancel();
     super.onDestroy();
@@ -138,12 +140,17 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (!beam.prefs.enabled && !BeamService.running) stopWhenIdle();
   }
 
-  private void stopWhenIdle() {
-    beam.main.postDelayed(() -> {
-      if (beam.prefs.enabled || BeamService.running || hasWindowFocus()) return;
-      for (Transfer t : beam.tx.values()) if (t.active() && !Transfer.ASKING.equals(t.state)) { stopWhenIdle(); return; }
+  // One check at a time (leaving the app repeatedly used to stack up several), and none once this screen is gone.
+  private final Runnable idleCheck = new Runnable() {
+    @Override public void run() {
+      if (isDestroyed() || beam.prefs.enabled || BeamService.running || hasWindowFocus()) return;
+      for (Transfer t : beam.tx.values()) if (t.active() && !Transfer.ASKING.equals(t.state)) { beam.main.postDelayed(this, 5000); return; }
       beam.stop();
-    }, 5000);
+    }
+  };
+  private void stopWhenIdle() {
+    beam.main.removeCallbacks(idleCheck);
+    beam.main.postDelayed(idleCheck, 5000);
   }
 
   @Override protected void onPause() {
@@ -443,11 +450,9 @@ public class MainActivity extends Activity implements Beam.Listener {
           Fx.bounce(circle);
           View badge = c.findViewWithTag("badge");
           Fx.bounce(badge);
-          final View target = t.incoming || circle == null ? badge : circle;
-          final int n = t.incoming ? 18 : 12;
-          beam.main.postDelayed(() -> Fx.burst(overlay, target, n), 60);
-          if (t.incoming) beam.main.postDelayed(() -> Fx.confetti(overlay, 46), 120);
-          else beam.main.postDelayed(() -> Fx.rise(overlay, circle, "Sent"), 120);
+          // Done: a green check pops onto the device it was with. No confetti.
+          final View target = circle != null ? circle : badge;
+          beam.main.postDelayed(() -> Fx.check(overlay, target), 80);
         } else if (Transfer.FAILED.equals(t.state) && !Transfer.ASKING.equals(prev)) {
           Fx.shake(c);
         }

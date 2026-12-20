@@ -216,6 +216,36 @@ final class Fx {
   }
 
   /** A "Sent" pill floats up out of the device you sent to. */
+  /** A green check that pops onto a device's corner when a transfer with it finishes, holds, then fades. */
+  static void check(FrameLayout overlay, View target) {
+    if (overlay == null || target == null || !target.isAttachedToWindow()) return;
+    Context c = overlay.getContext();
+    TextView tick = Ui.text(c, "\u2713", 15, 0xFF062417, true);
+    tick.setGravity(android.view.Gravity.CENTER);
+    android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+    g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    g.setColor(Ui.GOOD);
+    g.setStroke(Ui.dp(c, 3), Ui.BG);
+    tick.setBackground(g);
+    int size = Ui.dp(c, 28);
+    overlay.addView(tick, new FrameLayout.LayoutParams(size, size));
+    float[] at = centerIn(overlay, target);
+    float off = target.getWidth() * 0.34f;
+    tick.setX(at[0] + off - size / 2f);
+    tick.setY(at[1] + off - size / 2f);
+    if (!on()) {
+      tick.setAlpha(1f);
+      tick.postDelayed(() -> overlay.removeView(tick), 2400);
+      return;
+    }
+    tick.setAlpha(0f);
+    tick.setScaleX(0.3f);
+    tick.setScaleY(0.3f);
+    tick.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(new OvershootInterpolator(2.2f))
+        .withEndAction(() -> tick.animate().alpha(0f).scaleX(0.85f).scaleY(0.85f).setStartDelay(1800).setDuration(400)
+            .withEndAction(() -> overlay.removeView(tick)).start()).start();
+  }
+
   static void rise(FrameLayout overlay, View target, String label) {
     if (!on() || overlay == null || target == null || !target.isAttachedToWindow()) return;
     Context c = overlay.getContext();

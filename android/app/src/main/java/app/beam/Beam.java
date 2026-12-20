@@ -892,6 +892,21 @@ final class Beam {
   /** Called by transfers (on the main thread) when they change state. */
   void transferChanged(Transfer t) {
     notify.transfer(t);
+    if (!t.active()) pruneFinished();
     changed();
+  }
+
+  /**
+   * Finished transfers stay listed (with Send again and the like), but only the latest 30: Beam can run in the
+   * background for weeks, and each one holds its file list, and for things sent, a temporary copy.
+   */
+  void pruneFinished() {
+    java.util.List<Transfer> ended = new java.util.ArrayList<>();
+    for (Transfer x : tx.values()) if (!x.active()) ended.add(x);
+    for (int i = 0; i < ended.size() - 30; i++) {
+      Transfer x = ended.get(i); // oldest first: tx keeps the order they started in
+      tx.remove(x.tid);
+      if (!x.incoming) x.cleanupTemp();
+    }
   }
 }

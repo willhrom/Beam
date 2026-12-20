@@ -327,6 +327,9 @@ final class ProgressPopup {
     shownState = ""
     gen += 1
     let mine = gen
+    // Nothing to animate once it's gone.
+    shine.removeAnimation(forKey: "sweep")
+    halo.removeAnimation(forKey: "breathe")
     if calm { panel.orderOut(nil); return }
     let from = panel.frame
     NSAnimationContext.runAnimationGroup({ ctx in

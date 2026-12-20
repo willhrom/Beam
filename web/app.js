@@ -253,16 +253,24 @@ function duplicates() {
 
 // ---------- server connection ----------
 let ws, wsTimer, backoff = 1000;
-function connect() {
+// One connection at a time. Opening a second one from the same device made the server swap them, each
+// close made the page reconnect, and the two kicked each other off forever ("Looking for devices" on loop).
+function connect(force) {
   clearTimeout(wsTimer);
+  if (!force && ws && (ws.readyState === 0 || ws.readyState === 1)) return; // already connected or connecting
+  if (ws) { const old = ws; old.onclose = old.onmessage = null; try { old.close(); } catch {} }
+  S.replaced = false;
   const url = location.origin.replace(/^http/, "ws") + "/ws";
-  ws = new WebSocket(url);
-  ws.onmessage = (e) => e.data !== "pong" && onServer(JSON.parse(e.data)).catch((err) => console.error(err));
-  ws.onclose = () => {
+  const sock = (ws = new WebSocket(url));
+  sock.onmessage = (e) => { if (sock === ws && e.data !== "pong") onServer(JSON.parse(e.data)).catch((err) => console.error(err)); };
+  sock.onclose = (e) => {
+    if (sock !== ws) return; // an old connection closing: nothing to do with the current one
     S.online = false;
     S.peers = [];
     render();
     if (S.guestGone) return; // the guest link expired or was turned off: don't keep knocking
+    // 4000: this same device connected again somewhere else (Beam open twice). Don't fight over it.
+    if (e && e.code === 4000) { S.replaced = true; render(); return; }
     wsTimer = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 30000);
   };
@@ -275,8 +283,8 @@ setInterval(() => { if (S.online && Date.now() - (S.iceAt || 0) > 4 * 3600 * 100
 const markAway = () => document.documentElement.classList.toggle("away", document.hidden);
 document.addEventListener("visibilitychange", markAway);
 markAway();
-document.addEventListener("visibilitychange", () => { if (!document.hidden && (!ws || ws.readyState > 1)) { backoff = 1000; connect(); } });
-window.addEventListener("online", () => { backoff = 1000; connect(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !S.replaced && (!ws || ws.readyState > 1)) { backoff = 1000; connect(); } });
+window.addEventListener("online", () => { if (S.replaced) return; backoff = 1000; connect(); });
 
 async function onServer(m) {
   switch (m.t) {
@@ -411,11 +419,13 @@ async function onServer(m) {
       if (S.tfaOpen) showTfa({ codes: m.recovery, renewed: m.renewed });
       break;
     case "2fa-off":
+      clearTimeout(S.tfaTimer);
       if (S.user) { S.user.tfa = false; S.user.rc = 0; }
       if (S.tfaOpen) showTfa();
       toast("Two-step sign-in is off");
       break;
     case "2fa-error":
+      clearTimeout(S.tfaTimer);
       if (S.tfaOpen && $("#tfaErr")) { $("#tfaErr").textContent = m.reason; $("#tfaErr").hidden = false; const b = $("#tfaGo"); if (b) b.disabled = false; }
       else toast(m.reason);
       break;
@@ -443,6 +453,7 @@ async function onServer(m) {
       toast(m.reason || "Signed out");
       break;
     case "account-error":
+      if (S.tfaOpen && $("#tfaErr")) { clearTimeout(S.tfaTimer); $("#tfaErr").textContent = m.reason; $("#tfaErr").hidden = false; const b = $("#tfaGo"); if (b) b.disabled = false; break; }
       toast(m.reason);
       break;
     case "account-alert": {
@@ -1479,7 +1490,21 @@ function pruneFinished() {
     S.tx.delete(x.tid);
     document.querySelector(`[data-tid="${x.tid}"]`)?.remove();
   }
+  // In a browser, received files that weren't saved to a folder live in memory until you press Save.
+  // Keep at most ~300 MB of them: past that, the oldest let go (their row says to send them again).
+  let held = 0;
+  const done = [...S.tx.values()].filter((x) => x.state === "done" && x.dir === "in" && x.sink === "memory").reverse(); // newest first
+  for (const x of done) {
+    let dropped = false;
+    for (const r of x.received || []) {
+      if (!r.url) continue;
+      held += r.size || 0;
+      if (held > MEM_KEEP) { try { URL.revokeObjectURL(r.url); } catch {} r.url = null; r.gone = true; dropped = true; }
+    }
+    if (dropped) renderTx(x);
+  }
 }
+const MEM_KEEP = 300 * 1024 * 1024;
 
 function finish(t) {
   if (t.state === "done" || t.state === "failed") return;
@@ -2097,13 +2122,16 @@ function render() {
   // A new device pops in with a little ping from the beam.
   fresh.forEach((el, i) => setTimeout(() => { if (el.isConnected) { FX.pulse(el.querySelector(".avatar"), "ping", 1000); FX.spark(FX.you(), el.querySelector(".avatar"), { ms: 600 }); } }, 120 + i * 90));
   $("#empty").style.display = S.peers.length || (S.offline || []).length ? "none" : "";
-  $("#empty").innerHTML = S.guest ? `${esc(S.guest.toName)} isn't online right now<small>Ask them to open Beam. This page will connect by itself.</small>`
+  $("#empty").innerHTML = S.replaced ? `Beam is open in another window on this device<small>Only one window can be connected at a time. <a href="#" id="useHere">Use it here</a></small>`
+    : S.guest ? `${esc(S.guest.toName)} isn't online right now<small>Ask them to open Beam. This page will connect by itself.</small>`
     : !S.user && !S.online && ws && ws.readyState === 1 ? "Sign in to use Beam" : S.online
     ? "Looking for devices<small>Open Beam on another device that's signed in as you, or on this WiFi.</small>"
     : "Connecting to Beam…";
   $("#me").innerHTML = S.guest ? `<b>${esc(store.get("guestName", "") || "Guest")}</b><span>Tap ${esc(S.guest.toName)} to send them files</span>`
     : S.pending ? `<b>Choose a device to send ${esc(pendingLabel())}</b><a href="#" id="pcx">Cancel</a>`
     : `<b>${esc(S.name)}</b><span>Visible to your devices</span>${S.peers.length > 1 ? `<a href="#" id="many">Send to several devices</a>` : ""}`;
+  const useHere = $("#useHere");
+  if (useHere) useHere.onclick = (e) => { e.preventDefault(); S.replaced = false; backoff = 1000; connect(true); render(); };
   const many = $("#many");
   if (many) many.onclick = (e) => { e.preventDefault(); chooseWhatMany(); };
   const pcx = $("#pcx");
@@ -2316,6 +2344,8 @@ function renderTx(t) {
           `<button class="btn ghost small" data-copy="${esc(r.text)}">Copy</button></div>`;
       } else if (r.url) {
         body += `<div class="file"><span>${r.path ? `<span class="sub">${esc(r.path)}/</span>` : ""}${esc(r.name)}</span><a class="btn ghost small" href="${r.url}" download="${esc(r.name)}">Save</a></div>`;
+      } else if (r.gone) {
+        body += `<div class="file"><span>${r.path ? `<span class="sub">${esc(r.path)}/</span>` : ""}${esc(r.name)}</span><span class="sub">No longer kept. Ask for it again</span></div>`;
       } else if ("folder" in r) {
         body += `<div class="file"><span>${esc(r.name)}</span><span class="sub">Saved${r.folder ? " in " + esc(r.folder) : ""}</span></div>`;
       } else if (r.nid) {
@@ -2496,6 +2526,23 @@ const FX = {
     }
   },
   // A check mark floats up out of the device you sent to.
+  check(el) {
+    if (!el || document.hidden) return;
+    const r = el.getBoundingClientRect();
+    if (!r.width) return;
+    const d = document.createElement("div");
+    d.className = "done-check";
+    d.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12.5l4 4 8-9"/></svg>';
+    d.style.left = r.left + r.width * 0.84 + "px";
+    d.style.top = r.top + r.height * 0.84 + "px";
+    this.layer().appendChild(d);
+    const frames = this.calm()
+      ? [{ opacity: 0 }, { opacity: 1, offset: 0.1 }, { opacity: 1, offset: 0.85 }, { opacity: 0 }]
+      : [{ transform: "translate(-50%, -50%) scale(.3)", opacity: 0 }, { transform: "translate(-50%, -50%) scale(1.15)", opacity: 1, offset: 0.12 },
+         { transform: "translate(-50%, -50%) scale(1)", opacity: 1, offset: 0.2 }, { transform: "translate(-50%, -50%) scale(1)", opacity: 1, offset: 0.85 },
+         { transform: "translate(-50%, -50%) scale(.85)", opacity: 0 }];
+    d.animate(frames, { duration: 2600, easing: "ease-out", fill: "forwards" }).onfinish = () => d.remove();
+  },
   rise(el, text) {
     if (this.calm() || document.hidden) return;
     const c = this.center(el);
@@ -2543,9 +2590,9 @@ const FX = {
       const target = t.dir === "out" ? peer : el.querySelector(".tx-ico");
       if (peer) this.pulse(peer, "landed", 1100);
       this.pulse(el.querySelector(".tx-ico"), "pop", 700);
-      setTimeout(() => this.burst(target || el.querySelector(".tx-ico"), { n: t.dir === "in" ? 18 : 12, size: t.dir === "in" ? 64 : 50 }), 60);
-      if (t.dir === "in") this.confetti();
-      else if (peer) this.rise(peer, "Sent");
+      // Done: a green check pops onto the device it was with (or the transfer's own icon if that device
+      // isn't on screen), holds a moment and fades. No confetti.
+      setTimeout(() => this.check(peer || target || el.querySelector(".tx-ico")), 80);
     }
     if (t.state === "failed" && prev && prev !== "asking") this.pulse(el, "shake", 600);
   },
@@ -3344,7 +3391,20 @@ async function loadQr() {
   if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
   return !!window.qrcode;
 }
+// If the server doesn't answer a two-step request (an older server that doesn't know it), say so after a few
+// seconds instead of leaving the button doing nothing.
+function tfaWait() {
+  clearTimeout(S.tfaTimer);
+  S.tfaTimer = setTimeout(() => {
+    if (!S.tfaOpen) return;
+    const e = $("#tfaErr"), b = $("#tfaGo");
+    const msg = "Beam's server didn't answer. It's probably still on an older version without two-step sign-in. On GitHub, check that the latest \u201cDeploy server\u201d run finished with a green tick, then try again.";
+    if (e) { e.textContent = msg; e.hidden = false; } else toast("Beam's server didn't answer. It may need updating");
+    if (b) b.disabled = false;
+  }, 8000);
+}
 function showTfa(step) {
+  clearTimeout(S.tfaTimer);
   S.tfaOpen = true;
   S.tfaStep = step || null;
   const on = !!(S.user && S.user.tfa);
@@ -3375,7 +3435,7 @@ function showTfa(step) {
       <div class="actions"><button class="btn ghost" id="tfaCx">Cancel</button><button class="btn primary" id="tfaGo">Turn on</button></div>`, close);
     loadQr().then((ok) => { if (!ok || !$("#tfaQr")) return; const q = qrcode(0, "M"); q.addData(step.setup.uri); q.make(); $("#tfaQr").innerHTML = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); });
     $("#tfaCx").onclick = () => showTfa();
-    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-enable", code: $("#tfaCode").value.trim() }); };
+    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-enable", code: $("#tfaCode").value.trim() }); tfaWait(); };
     $("#tfaCode").focus();
     return;
   }
@@ -3383,9 +3443,13 @@ function showTfa(step) {
     openSheet(`<h2>Two-step sign-in</h2>
       <p>Signing in on a new device will need your PIN <b>and</b> a 6-digit code from an authenticator app on your phone. Someone who learns your PIN still can't get in.</p>
       <p class="hint">Devices you're already signed in on aren't affected.</p>
+      <div class="alert tfa-err" id="tfaErr" role="alert" hidden></div>
       <div class="actions"><button class="btn ghost" id="tfaCx">Not now</button><button class="btn primary" id="tfaGo">Set up</button></div>`, close);
     $("#tfaCx").onclick = closeSheet;
-    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; wsSend({ t: "2fa-begin" }); };
+    $("#tfaGo").onclick = () => {
+      if (!ws || ws.readyState !== 1) { $("#tfaErr").textContent = "Beam isn't connected right now. Check your connection and try again."; $("#tfaErr").hidden = false; return; }
+      $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-begin" }); tfaWait();
+    };
     return;
   }
   const pinAttrs = 'inputmode="numeric" autocomplete="off" maxlength="12"';
@@ -3395,7 +3459,7 @@ function showTfa(step) {
     <input type="password" id="tfaPin" placeholder="PIN" ${pinAttrs}>
     ${codeIn("Code from the app, or a recovery code")}${err}
     <div class="actions"><button class="btn danger" id="tfaOff">Turn off</button><button class="btn ghost" id="tfaNew">New recovery codes</button><button class="btn primary" id="tfaCx">Done</button></div>`, close);
-  const go = (t) => { $("#tfaErr").hidden = true; wsSend({ t, pin: $("#tfaPin").value, code: $("#tfaCode").value.trim() }); };
+  const go = (t) => { $("#tfaErr").hidden = true; wsSend({ t, pin: $("#tfaPin").value, code: $("#tfaCode").value.trim() }); tfaWait(); };
   $("#tfaOff").onclick = () => { if (confirm("Turn off two-step sign-in? New devices will need only your PIN.")) go("2fa-off"); };
   $("#tfaNew").onclick = () => go("2fa-new-codes");
   $("#tfaCx").onclick = closeSheet;
