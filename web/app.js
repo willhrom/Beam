@@ -1216,10 +1216,6 @@ async function renderGuestLink(m) {
 // ----- synced folders (Mac and Windows apps) -----
 // Two computers of mine each keep a folder with the same name; new and changed files go both ways
 // (subfolders too). Nothing is ever deleted. The apps watch the folders; the page carries the files.
-function syncSummary() {
-  const n = (S.syncs || []).filter((x) => x.active).length;
-  return n ? n + (n === 1 ? " folder in sync" : " folders in sync") : "Keep a folder the same on two computers";
-}
 async function syncSend(files, to, batch, sid) {
   const peer = S.peers.find((p) => p.id === to);
   if (!peer || !files.length) return native.postMessage({ op: "syncDone", batch, result: peer ? "done" : "offline" });
@@ -1355,10 +1351,6 @@ function dropReport(t, result) {
   if (!t.dropBatch || !native) return;
   native.postMessage({ op: "dropDone", batch: t.dropBatch, result });
   t.dropBatch = null;
-}
-function dropSummary() {
-  const n = (S.dropFolders || []).length;
-  return n ? n + (n === 1 ? " folder sends automatically" : " folders send automatically") : "Send new files from a folder automatically";
 }
 // "/Users/will/Desktop/Graphics" → "~/Desktop/Graphics"; "C:\\Users\\Will\\Desktop" → "~\\Desktop"
 function shortPath(p) {
@@ -1830,10 +1822,10 @@ function notify(tag, title, body, actions, extra) {
 window.beamNative = {
   boot(d) { if (window.__beamBoot) window.__beamBoot(d); },
   // Drop folders: the app's list changed, or it has new files to send (Mac passes file refs).
-  dropFolders(list) { S.dropFolders = Array.isArray(list) ? list : []; if (!$("#sheet").hidden && $("#dadd")) dropFoldersSheet(); if (!$("#sheet").hidden && $("#drops")) { const sm = $("#dropsSub"); if (sm) sm.textContent = dropSummary(); } },
+  dropFolders(list) { S.dropFolders = Array.isArray(list) ? list : []; if (!$("#sheet").hidden && $("#dadd")) dropFoldersSheet(); },
   dropSend(list, to, batch, folder) { dropSend((list || []).map(macFile), to, batch, folder); },
   // Synced folders: the app's list, new/changed files to send, and a folder it just made or picked.
-  syncs(list) { S.syncs = Array.isArray(list) ? list : []; if (!$("#sheet").hidden && $("#sadd")) syncSheet(); const sm = $("#syncSub"); if (sm) sm.textContent = syncSummary(); },
+  syncs(list) { S.syncs = Array.isArray(list) ? list : []; if (!$("#sheet").hidden && $("#sadd")) syncSheet(); },
   syncSend(list, to, batch, sid) { syncSend((list || []).map((f) => { const x = macFile(f); x.beamMtime = f.mtime; x.beamCtime = f.ctime; return x; }), to, batch, sid); },
   syncPicked(sid, name) { syncInvite(sid, name); },
   syncReady(sid, ok) { syncAccepted(sid, ok); },
@@ -2951,7 +2943,6 @@ function bindSettingInputs() {
 }
 function showSettings() {
   S.inSettings = true;
-  const pairedN = Object.keys(S.paired).length;
   const initial = S.user ? esc((S.user.name || S.user.username || "?").trim().charAt(0).toUpperCase()) : "?";
   openSheet(`<div class="set-head"><h2>Settings</h2></div>
     <button class="set-who" id="acctPage"><span class="set-avatar">${initial}</span><span>${S.user ? esc(S.user.name) : "Not signed in"}<small>${!S.user ? "" : String(S.user.name).toLowerCase() === String(S.user.username).toLowerCase() ? "Account, PIN and sign out" : "Signed in as " + esc(S.user.username)}</small></span>${CHEV}</button>
@@ -2960,15 +2951,15 @@ function showSettings() {
     <div class="group">
       <label class="opt field"><i class="ico">${SET_ICONS.name}</i><span>Name</span><input type="text" id="nm" maxlength="40" value="${esc(S.name)}" aria-label="Device name"></label>
       ${navRow("rxPage", "receive", "Receiving")}
-      ${navRow("pairPage", "pair", "Paired devices", pairedN ? pairedN + " paired" : "Send with someone else's device")}
+      ${navRow("pairPage", "pair", "Paired devices")}
     </div>
 
     <h3>Other ways to send</h3>
     <div class="group">
-      ${native ? navRow("syncs", "sync", "Synced folders", `<span id="syncSub">${syncSummary()}</span>`) : ""}
-      ${native ? navRow("drops", "drop", "Drop folders", `<span id="dropsSub">${dropSummary()}</span>`) : ""}
-      ${navRow("guestqr", "qr", "Guest QR code", "Someone without Beam sends to this device")}
-      ${navRow("iphone", "phone", "Send from iPhone", "Beam in the iPhone share sheet")}
+      ${native ? navRow("syncs", "sync", "Synced folders") : ""}
+      ${native ? navRow("drops", "drop", "Drop folders", "Keep a shared folder between two devices") : ""}
+      ${navRow("guestqr", "qr", "Guest QR code")}
+      ${navRow("iphone", "phone", "Send from iPhone")}
     </div>
 
     <h3>Help</h3>

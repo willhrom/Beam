@@ -1023,8 +1023,7 @@ public class MainActivity extends Activity implements Beam.Listener {
       if (isOn) BeamService.start(this); else BeamService.stop(this);
     });
     navRow(dev, "receive", "Receiving", null, false, v -> { self[0].dismiss(); receivingPage(); });
-    int pairedN = beam.prefs.paired.size();
-    navRow(dev, "pair", "Paired devices", pairedN > 0 ? pairedN + " paired" : "Send with someone else's device", false, v -> { self[0].dismiss(); pairedPage(); });
+    navRow(dev, "pair", "Paired devices", null, false, v -> { self[0].dismiss(); pairedPage(); });
     l.addView(dev);
 
     // Help
@@ -1062,9 +1061,39 @@ public class MainActivity extends Activity implements Beam.Listener {
     ScrollView sv = new ScrollView(this);
     sv.addView(l);
     Fx.stagger(l);
-    AlertDialog.Builder b = Ui.dialog(this).setCustomTitle(Ui.title(this, title)).setView(sv).setPositiveButton("Done", null);
-    if (back != null) b.setNeutralButton("‹ Settings", (d, w) -> back.run());
-    return b.show();
+    // The page scrolls; the buttons stay put underneath it, in Beam's own style rather than plain text buttons.
+    LinearLayout frame = Ui.col(this);
+    frame.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));
+    LinearLayout foot = Ui.row(this);
+    foot.setPadding(Ui.dp(this, 18), Ui.dp(this, 10), Ui.dp(this, 18), Ui.dp(this, 18));
+    frame.addView(foot, new LinearLayout.LayoutParams(-1, -2));
+    AlertDialog d = Ui.dialog(this).setCustomTitle(Ui.title(this, title)).setView(frame).create();
+    int h = Ui.dp(this, 48);
+    if (back != null) {
+      android.widget.Button b = Ui.button(this, "Back", 0x14FFFFFF, Ui.TEXT, v -> { d.dismiss(); back.run(); });
+      android.graphics.drawable.Drawable arrow = getDrawable(getResources().getIdentifier("ic_back", "drawable", getPackageName()));
+      if (arrow != null) {
+        arrow = arrow.mutate();
+        arrow.setTint(Ui.TEXT);
+        int sz = Ui.dp(this, 18);
+        arrow.setBounds(0, 0, sz, sz);
+        b.setCompoundDrawablesRelative(arrow, null, null, null);
+        b.setCompoundDrawablePadding(Ui.dp(this, 2));
+      }
+      b.setBackground(Ui.round(0x14FFFFFF, h / 2f));
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, h, 1f);
+      lp.setMarginEnd(Ui.dp(this, 10));
+      foot.addView(b, lp);
+    }
+    android.widget.Button done = Ui.button(this, "Done", Ui.ACCENT, 0xFFFFFFFF, v -> d.dismiss());
+    android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(
+        android.graphics.drawable.GradientDrawable.Orientation.TL_BR, new int[] { Ui.ACCENT, Ui.ACCENT2 });
+    g.setCornerRadius(h / 2f);
+    done.setBackground(g);
+    foot.addView(done, new LinearLayout.LayoutParams(0, h, 1f));
+    for (int i = 0; i < foot.getChildCount(); i++) Fx.squishOnTouch(foot.getChildAt(i));
+    d.show();
+    return d;
   }
 
   private void receivingPage() {
@@ -1165,18 +1194,53 @@ public class MainActivity extends Activity implements Beam.Listener {
   private void accountPage() {
     LinearLayout l = page();
     final AlertDialog[] self = new AlertDialog[1];
-    LinearLayout acc = group();
+    boolean owner = beam.account != null && beam.account.optBoolean("admin");
+
+    // Who's signed in: a big picture with their initial, the name, the username, and a badge for the owner.
     LinearLayout me = Ui.col(this);
-    me.addView(Ui.text(this, beam.account == null ? "Not signed in" : beam.account.optString("name"), 15, Ui.TEXT, true));
-    if (beam.account != null) me.addView(Ui.text(this, "Username " + beam.account.optString("username") + (beam.account.optBoolean("admin") ? ". You manage this Beam" : ""), 12, Ui.DIM, false));
-    addRow(acc, me);
-    if (beam.account != null && beam.account.optBoolean("admin")) navRow(acc, "people", "Manage people", "Opens in your browser", false, v -> open(Uri.parse(Beam.SERVER), null));
-    navRow(acc, "pin", "Change PIN", null, false, v -> { self[0].dismiss(); showChangePin(); });
-    l.addView(acc);
+    me.setGravity(Gravity.CENTER_HORIZONTAL);
+    me.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 18));
+    String nm = beam.account == null ? "?" : beam.account.optString("name", beam.account.optString("username", "?")).trim();
+    TextView av = Ui.text(this, nm.isEmpty() ? "?" : nm.substring(0, 1).toUpperCase(), 28, Color.WHITE, true);
+    av.setGravity(Gravity.CENTER);
+    android.graphics.drawable.GradientDrawable avBg = new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR, new int[] { Ui.ACCENT, Ui.ACCENT2 });
+    avBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    av.setBackground(avBg);
+    me.addView(av, new LinearLayout.LayoutParams(Ui.dp(this, 72), Ui.dp(this, 72)));
+    TextView name = Ui.text(this, beam.account == null ? "Not signed in" : beam.account.optString("name"), 19, Ui.TEXT, true);
+    name.setGravity(Gravity.CENTER);
+    me.addView(name, Ui.margins(this, -2, -2, 0, 10, 0, 0));
+    if (beam.account != null) {
+      TextView user = Ui.text(this, "@" + beam.account.optString("username"), 13, Ui.DIM, false);
+      user.setGravity(Gravity.CENTER);
+      me.addView(user);
+    }
+    if (owner) {
+      TextView badge = Ui.text(this, "Owner", 11.5f, Ui.ACCENT2, true);
+      badge.setBackground(Ui.round(0x1F5CC8FF, Ui.dp(this, 10)));
+      badge.setPadding(Ui.dp(this, 10), Ui.dp(this, 3), Ui.dp(this, 10), Ui.dp(this, 3));
+      me.addView(badge, Ui.margins(this, -2, -2, 0, 8, 0, 0));
+    }
+    l.addView(me);
+
+    // Signing in on this account.
+    l.addView(label("Sign-in"));
+    LinearLayout sign = group();
+    navRow(sign, "pin", "Change PIN", null, false, v -> { self[0].dismiss(); showChangePin(); });
+    l.addView(sign);
+
+    // Only the owner can invite and remove people (done on the web, where there's room for it).
+    if (owner) {
+      l.addView(label("People"));
+      LinearLayout ppl = group();
+      navRow(ppl, "people", "Invite and manage people", "Opens in your browser", false, v -> open(Uri.parse(Beam.SERVER), null));
+      l.addView(ppl);
+    }
+
     LinearLayout out = group();
     navRow(out, "out", "Sign out of this phone", null, true, v -> Ui.dialog(this).setMessage("Sign out of Beam on this phone?")
         .setPositiveButton("Sign out", (d, w) -> { self[0].dismiss(); beam.logout(); }).setNegativeButton("Cancel", null).show());
-    l.addView(out, Ui.margins(this, -1, -2, 0, 12, 0, 0));
+    l.addView(out, Ui.margins(this, -1, -2, 0, 22, 0, 0));
     self[0] = showPage("Account", l, this::showSettings);
   }
 
