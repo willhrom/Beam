@@ -2938,9 +2938,8 @@ function navRow(id, icon, label, sub, cls = "") {
 }
 // A page inside Settings, with a back button to the main page.
 function settingsPage(title, body, onOpen) {
-  openSheet(`<div class="page-head"><button class="back" id="pgBack" aria-label="Back to Settings">${CHEV}<span>Settings</span></button></div>
-    <h2>${title}</h2>${body}
-    <div class="actions sticky"><button class="btn primary" id="done">Done</button></div>`, saveSettings);
+  openSheet(`<h2>${title}</h2>${body}
+    <div class="actions sticky foot"><button class="btn ghost back-btn" id="pgBack" aria-label="Back to Settings">${CHEV}<span>Back</span></button><button class="btn primary" id="done">Done</button></div>`, saveSettings);
   $("#pgBack").onclick = () => { saveSettings(); sheetOnClose = null; showSettings(); };
   $("#done").onclick = closeSheet;
   bindSettingInputs();
@@ -2979,7 +2978,7 @@ function showSettings() {
       ${native ? navRow("upd", "update", "Check for updates", `<span id="appVer">${S.appVersion ? "Version " + esc(S.appVersion) : "Beam for " + (nativeKind === "windows" ? "Windows" : "Mac")}</span>`) : ""}
     </div>
     <p class="hint">Device code ${shortId(Id.id)}</p>
-    <div class="actions sticky"><button class="btn primary" id="done">Done</button></div>`, saveSettings);
+    <div class="actions sticky foot"><button class="btn primary" id="done">Done</button></div>`, saveSettings);
   bindSettingInputs();
   const go = (id, fn) => { const el = $("#" + id); if (el) el.onclick = () => { saveSettings(); sheetOnClose = null; fn(); }; };
   $("#done").onclick = closeSheet;
@@ -3064,14 +3063,24 @@ function pairedPage() {
 }
 
 function accountPage() {
+  const u = S.user;
+  const initial = u ? esc((u.name || u.username || "?").trim().charAt(0).toUpperCase()) : "?";
+  const tfaSub = u && u.tfa ? `On · ${u.rc || 0} recovery code${u.rc === 1 ? "" : "s"} left` : "Off";
   settingsPage("Account", `
-    <div class="group">
-      <div class="opt"><span>${S.user ? esc(S.user.name) : "Not signed in"}<small>${S.user ? "Username " + esc(S.user.username) + (S.user.admin ? ". You manage this Beam" : "") : ""}</small></span></div>
-      ${S.user && S.user.admin ? navRow("ppl", "people", "Manage people", S.user.owner ? "Add people, reset PINs, sign out devices" : "See who uses Beam, sign out devices") : ""}
-      ${navRow("cpin", "pin", "Change PIN", "")}
-      ${navRow("tfa", "shield", "Two-step sign-in", S.user && S.user.tfa ? `On · ${S.user.rc || 0} recovery code${S.user.rc === 1 ? "" : "s"} left` : "Off: new devices need only your PIN")}
+    <div class="acct-me">
+      <span class="acct-avatar">${initial}</span>
+      <b>${u ? esc(u.name) : "Not signed in"}</b>
+      ${u ? `<small>@${esc(u.username)}</small>` : ""}
+      ${u && u.owner ? '<span class="acct-badge">Owner</span>' : u && u.admin ? '<span class="acct-badge">Admin</span>' : ""}
     </div>
-    <div class="group">${navRow("sout", "out", "Sign out of this device", "", "danger")}</div>`,
+    <h3>Sign-in</h3>
+    <div class="group">
+      ${navRow("cpin", "pin", "Change PIN", "")}
+      ${navRow("tfa", "shield", "Two-step sign-in", tfaSub)}
+    </div>
+    ${u && u.admin ? `<h3>People</h3>
+    <div class="group">${navRow("ppl", "people", u.owner ? "Invite and manage people" : "Manage people", u.owner ? "Add people, reset PINs, sign out devices" : "See who uses Beam, sign out devices")}</div>` : ""}
+    <div class="group acct-out">${navRow("sout", "out", "Sign out of this device", "", "danger")}</div>`,
   () => {
     if ($("#ppl")) $("#ppl").onclick = () => { sheetOnClose = null; S.adminOpen = true; showPeople(); wsSend({ t: "admin-list" }); };
     $("#cpin").onclick = () => { sheetOnClose = null; showChangePin(); };

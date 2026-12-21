@@ -614,3 +614,21 @@ img.dev { display: block; object-fit: contain; pointer-events: none; -webkit-use
 .card .send-rows .nav > span { font-size: 15px; }
 /* Row icons sit in a blue tile with a blue drawing, the same as the phone app (the plain row-icon grey was overriding it). */
 .card .nav .ico svg { color: var(--signal); }
+
+/* Settings footer: Back (soft) and Done (blue), the same rounded buttons as the phone app. */
+.card .actions.foot { flex-wrap: nowrap; }
+.card .actions.foot .btn { height: 46px; border-radius: 23px; font-weight: 700; font-size: 14.5px; }
+.card .actions.foot .btn.primary { background: linear-gradient(135deg, var(--beam), #5cc8ff); border-color: transparent; box-shadow: 0 6px 18px rgba(47, 107, 255, .28); }
+.card .actions.foot .btn.primary:hover { background: linear-gradient(135deg, var(--beam-hover), #74d2ff); }
+.card .actions.foot .back-btn { background: rgba(255, 255, 255, .07); border-color: transparent; display: inline-flex; align-items: center; justify-content: center; gap: 2px; }
+.card .actions.foot .back-btn:hover { background: rgba(255, 255, 255, .11); }
+.card .actions.foot .back-btn svg { width: 18px; height: 18px; transform: scaleX(-1); color: var(--paper); }
+.card .actions.foot .btn:active { transform: scale(.96); }
+
+/* Account: who's signed in, big and centred. */
+.acct-me { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 4px 0 6px; }
+.acct-avatar { width: 72px; height: 72px; border-radius: 50%; background: linear-gradient(135deg, var(--beam), #5cc8ff); color: #fff; display: grid; place-items: center; font-size: 28px; font-weight: 700; }
+.acct-me b { margin-top: 10px; font-size: 19px; color: var(--paper); overflow-wrap: anywhere; }
+.acct-me small { font-size: 13px; color: var(--dim); }
+.acct-badge { margin-top: 8px; font-size: 11.5px; font-weight: 700; color: var(--signal); background: rgba(92, 200, 255, .12); border-radius: 10px; padding: 3px 10px; }
+.acct-out { margin-top: 22px; }
