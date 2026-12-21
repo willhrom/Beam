@@ -271,6 +271,10 @@ namespace Beam
         // Files and folders handed to the page this session: only these can be kept for a restart.
         readonly HashSet<string> handed = new(StringComparer.OrdinalIgnoreCase);
         readonly Uri server = new Uri(Program.Server);
+        /// <summary>Where the window's own copy of Beam's screens is shown from. A reserved name that never exists
+        /// on the internet: every request to it is answered by Beam itself, from the files built into the app.</summary>
+        static readonly Uri local = new Uri("https://beam-app.example");
+        bool usingLocal;
         bool online, quitting, pageReady;
         public bool Busy;
         public bool SignedIn;
@@ -408,7 +412,18 @@ namespace Beam
             var core = web.CoreWebView2;
             // Tell the page what this PC is (laptop or desktop) before any of its code runs,
             // so other devices show the right icon.
-            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = " + JsonSerializer.Serialize(Machine.Form()) + "; window.beamModel = " + JsonSerializer.Serialize(Machine.Model()) + "; window.beamMaker = " + JsonSerializer.Serialize(Machine.Maker()) + ";"); } catch { }
+            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = " + JsonSerializer.Serialize(Machine.Form()) + "; window.beamModel = " + JsonSerializer.Serialize(Machine.Model()) + "; window.beamMaker = " + JsonSerializer.Serialize(Machine.Maker()) + "; window.beamServer = " + JsonSerializer.Serialize(server.GetLeftPart(UriPartial.Authority)) + ";"); } catch { }
+            // Show the screens built into the app (works offline); an app built without them uses the server's.
+            usingLocal = LocalPages.Has("index.html");
+            if (usingLocal)
+            {
+                core.AddWebResourceRequestedFilter(local.GetLeftPart(UriPartial.Authority) + "/*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += (s, e) =>
+                {
+                    try { e.Response = LocalPages.Respond(env, e.Request.Uri, server); }
+                    catch (Exception ex) { Program.CrashLog("page", ex); }
+                };
+            }
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
@@ -426,17 +441,21 @@ namespace Beam
                 if (shareQueue.Count > 0 || shareTextQueue != null) { shareTimer?.Stop(); shareTimer?.Start(); }
             };
             core.ProcessFailed += (s, e) => { pageReady = false; try { core.Reload(); } catch { } };
-            core.Navigate(Program.Server + "/?app=windows");
+            core.Navigate(usingLocal ? local.GetLeftPart(UriPartial.Authority) + "/index.html?app=windows" : Program.Server + "/?app=windows");
         }
 
         /// <summary>Beam's own server. Only it may talk to the app (save keys, files, settings…).</summary>
-        bool IsServer(string uri) =>
-            Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == server.Scheme && u.Host == server.Host && u.Port == server.Port;
+        /// <summary>Beam's own page: the copy built into the app, or (for an app built without one) the server's.</summary>
+        bool IsServer(string uri)
+        {
+            var page = usingLocal ? local : server;
+            return Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == page.Scheme && u.Host == page.Host && u.Port == page.Port;
+        }
 
-        /// <summary>What the window may show: Beam's server, plus downloads Beam makes itself (blob:) and blank pages.
+        /// <summary>What the window may show: Beam's page, plus downloads Beam makes itself (blob:) and blank pages.
         /// Never data: pages, which could otherwise run their own script inside Beam's window.</summary>
         bool IsOurs(string uri) =>
-            uri.StartsWith("blob:" + server.GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
+            uri.StartsWith("blob:" + (usingLocal ? local : server).GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
 
         static void OpenExternal(string uri)
         {
@@ -3541,6 +3560,55 @@ namespace Beam
             }
             catch { }
             try { File.Delete(original); } catch { }
+        }
+    }
+
+    /// <summary>Beam's screens, built into the app (web/ in the repository). Answers the window's requests for
+    /// https://beam-app.example/... from those files, so nothing has to come from the internet to show Beam.</summary>
+    static class LocalPages
+    {
+        static Dictionary<string, string> names;
+        static Dictionary<string, string> Names()
+        {
+            if (names != null) return names;
+            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in typeof(LocalPages).Assembly.GetManifestResourceNames())
+                if (n.StartsWith("Beam.web/", StringComparison.Ordinal)) d[n.Substring(9).Replace('\\', '/')] = n;
+            return names = d;
+        }
+        public static bool Has(string path) => Names().ContainsKey(path);
+
+        static string TypeOf(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".html" => "text/html; charset=utf-8",
+            ".js" => "text/javascript; charset=utf-8",
+            ".css" => "text/css; charset=utf-8",
+            ".svg" => "image/svg+xml",
+            ".png" => "image/png",
+            ".woff2" => "font/woff2",
+            ".json" => "application/json",
+            ".txt" => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        };
+
+        public static CoreWebView2WebResourceResponse Respond(CoreWebView2Environment env, string uri, Uri server)
+        {
+            string path = Uri.TryCreate(uri, UriKind.Absolute, out var u) ? Uri.UnescapeDataString(u.AbsolutePath).TrimStart('/') : "";
+            if (path == "") path = "index.html";
+            if (path.Contains("..") || !Names().TryGetValue(path, out var name))
+                return env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes("Not found")), 404, "Not Found", "Content-Type: text/plain");
+            var data = new MemoryStream();
+            using (var s = typeof(LocalPages).Assembly.GetManifestResourceStream(name)) s.CopyTo(data);
+            data.Position = 0;
+            string origin = server.GetLeftPart(UriPartial.Authority);
+            string ws = (server.Scheme == "https" ? "wss://" : "ws://") + server.Authority;
+            string headers =
+                "Content-Type: " + TypeOf(path) + "\r\n" +
+                "Cache-Control: no-cache\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                // The same rules the server's copy has, plus permission to talk to the server.
+                "Content-Security-Policy: default-src 'self'; connect-src 'self' " + origin + " " + ws + " blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'";
+            return env.CreateWebResourceResponse(data, 200, "OK", headers);
         }
     }
 }

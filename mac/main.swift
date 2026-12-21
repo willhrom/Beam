@@ -18,6 +18,12 @@ func sharpen(_ layer: CALayer, grows: CGFloat = 1) {
 }
 
 let serverURL = URL(string: "__BEAM_URL__")!
+let usingLocalPages = LocalPages.available
+
+/// Beam's own page: the copy built into the app, or (for an app built without one) the server's.
+func isBeamPage(_ o: WKSecurityOrigin) -> Bool {
+  usingLocalPages ? o.protocol == LocalPages.scheme : o.host == serverURL.host
+}
 let repo = "__REPO__"
 
 /// Keeps Beam up to date: checks the latest release every few hours, downloads it in the
@@ -1172,12 +1178,62 @@ enum ResumeStore {
   static func forgetPartial(_ id: String) { var s = load(); if s.partials.removeValue(forKey: id) != nil { save(s) } }
 }
 
+/// Beam's screens, built into the app (Contents/Resources/web, copied from web/ when the app is built).
+/// The window shows them from beam-app://beam/ so it opens and works without the internet; only the
+/// connection to Beam's server (and the transfers themselves) go over the network.
+final class LocalPages: NSObject, WKURLSchemeHandler {
+  static let scheme = "beam-app"
+  static let page = URL(string: "beam-app://beam/index.html?app=mac")!
+  static var root: URL? { Bundle.main.resourceURL?.appendingPathComponent("web", isDirectory: true).standardizedFileURL }
+  static var available: Bool {
+    guard let r = root else { return false }
+    return FileManager.default.fileExists(atPath: r.appendingPathComponent("index.html").path)
+  }
+  static let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8",
+                      "svg": "image/svg+xml", "png": "image/png", "woff2": "font/woff2", "json": "application/json", "txt": "text/plain; charset=utf-8"]
+
+  func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+    guard let url = task.request.url, let root = Self.root else { task.didFailWithError(URLError(.badURL)); return }
+    var path = url.path
+    while path.hasPrefix("/") { path.removeFirst() }
+    if path.isEmpty { path = "index.html" }
+    let file = root.appendingPathComponent(path).standardizedFileURL
+    // Only files inside the app's web folder.
+    guard !path.contains(".."), file.path.hasPrefix(root.path + "/"), let data = try? Data(contentsOf: file) else {
+      if let r = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"]) {
+        task.didReceive(r); task.didReceive(Data("Not found".utf8)); task.didFinish()
+      } else { task.didFailWithError(URLError(.fileDoesNotExist)) }
+      return
+    }
+    let port = serverURL.port.map { ":\($0)" } ?? ""
+    let host = (serverURL.host ?? "") + port
+    let origin = "\(serverURL.scheme ?? "https")://\(host)"
+    let ws = (serverURL.scheme == "http" ? "ws://" : "wss://") + host
+    let headers = [
+      "Content-Type": Self.types[file.pathExtension.lowercased()] ?? "application/octet-stream",
+      "Content-Length": String(data.count),
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+      // The same rules the server's copy has, plus permission to talk to the server.
+      "Content-Security-Policy": "default-src 'self'; connect-src 'self' \(origin) \(ws) blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'",
+    ]
+    guard let r = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else {
+      task.didFailWithError(URLError(.cannotParseResponse)); return
+    }
+    task.didReceive(r)
+    task.didReceive(data)
+    task.didFinish()
+  }
+
+  func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
 // Lets the page read a shared Finder file piece by piece (so big videos never load all at once).
 final class FileReader: NSObject, WKScriptMessageHandlerWithReply {
   weak var app: AppDelegate?
   init(_ app: AppDelegate) { self.app = app }
   func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
-    guard m.frameInfo.isMainFrame, m.frameInfo.securityOrigin.host == serverURL.host,
+    guard m.frameInfo.isMainFrame, isBeamPage(m.frameInfo.securityOrigin),
           let d = m.body as? [String: Any], let fid = d["fid"] as? String, let url = app?.shared[fid],
           let off = (d["off"] as? NSNumber)?.uint64Value, let len = (d["len"] as? NSNumber)?.intValue, len > 0, len <= 8 << 20
     else { replyHandler(nil, "bad request"); return }
@@ -1405,7 +1461,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
   func buildWindow() {
     let config = WKWebViewConfiguration()
     // Tell the page what this Mac is, before any of its code runs, so other devices show the right icon.
-    config.userContentController.addUserScript(WKUserScript(source: "window.beamForm = \"\(Self.machineForm())\"; window.beamModel = \"\(Self.machineModel())\";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    let serverBase = serverURL.absoluteString.hasSuffix("/") ? String(serverURL.absoluteString.dropLast()) : serverURL.absoluteString
+    config.userContentController.addUserScript(WKUserScript(source: "window.beamForm = \"\(Self.machineForm())\"; window.beamModel = \"\(Self.machineModel())\"; window.beamServer = \"\(serverBase)\";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    if usingLocalPages { config.setURLSchemeHandler(LocalPages(), forURLScheme: LocalPages.scheme) }
     config.userContentController.add(self, name: "beam")
     config.userContentController.addScriptMessageHandler(FileReader(self), contentWorld: .page, name: "beamFile")
     config.websiteDataStore = .default()
@@ -1437,7 +1495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     window.contentView = box
     window.center()
     window.setFrameAutosaveName("BeamMain")
-    web.load(URLRequest(url: URL(string: serverURL.absoluteString + "/?app=mac")!))
+    web.load(URLRequest(url: usingLocalPages ? LocalPages.page : URL(string: serverURL.absoluteString + "/?app=mac")!))
   }
 
   func buildStatusItem() {
@@ -1498,6 +1556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
   func isOurs(_ url: URL?) -> Bool {
     guard let u = url else { return false }
+    if usingLocalPages { return u.scheme == LocalPages.scheme }
     return u.scheme == serverURL.scheme && u.host == serverURL.host
   }
 
@@ -1539,7 +1598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
   // MARK: - Bridge from the page
 
   func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-    guard m.frameInfo.isMainFrame, m.frameInfo.securityOrigin.host == serverURL.host,
+    guard m.frameInfo.isMainFrame, isBeamPage(m.frameInfo.securityOrigin),
           let d = m.body as? [String: Any], let op = d["op"] as? String else { return }
     let id = d["id"] as? String ?? ""
     switch op {

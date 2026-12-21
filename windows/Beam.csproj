@@ -28,4 +28,8 @@
     <EmbeddedResource Include="identity\beam-share.cer" LogicalName="Beam.share.cer" />
     <EmbeddedResource Include="identity-out\Beam.Share.msix" LogicalName="Beam.share.msix" Condition="Exists('identity-out\Beam.Share.msix')" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Beam's screens, built into the app so the window opens and works without the internet. -->
+    <EmbeddedResource Include="..\web\**\*" Exclude="..\web\_headers;..\web\sw.js;..\web\manifest.json" LogicalName="Beam.web/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

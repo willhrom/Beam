@@ -267,6 +267,9 @@ export class Hub extends DurableObject {
       return new Response(obj.body, { headers: {
         "Content-Type": "application/octet-stream", "Content-Length": String(obj.size), "Cache-Control": "no-store",
         "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'",
+        // The Mac and Windows apps run their own copy of the page, from their own address. The download link's
+        // secret token is what protects it (no cookies are involved), so any page holding the link may read it.
+        "Access-Control-Allow-Origin": "*",
       } });
     }
     const key = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "") || url.searchParams.get("key") || "";
