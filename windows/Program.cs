@@ -484,11 +484,13 @@ namespace Beam
         // ---------- the Windows Share window ----------
         void CheckShareMenu()
         {
+            ExplorerMenu.Log($"share check: installed={Installer.IsInstalledCopy} packageInApp={ShareMenu.Available} os={Environment.OSVersion.Version}");
             if (!Installer.IsInstalledCopy || !ShareMenu.Available) return;
             ShareMenu.PlaceIcons(); // also repairs the icons for copies registered before they were placed
             var state = ShareMenu.State();
+            ExplorerMenu.Log("share check: package is " + state);
             shareItem.Visible = state == ShareMenu.Status.Missing;
-            repairItem.Visible = state != ShareMenu.Status.Missing;
+            repairItem.Visible = true; // always offered, so the top-level right-click entry can be re-set up by hand
             if (state == ShareMenu.Status.Current) return;
             if (state == ShareMenu.Status.Outdated)
             {
