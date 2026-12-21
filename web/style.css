@@ -203,10 +203,6 @@ textarea { height: auto; min-height: 110px; padding: 10px 12px; resize: vertical
 .safety { color: var(--signal); }
 .list { display: flex; flex-direction: column; }
 .list .item { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); gap: 10px; }
-.big-choice { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 14px; }
-@media (max-width: 380px) { .big-choice { grid-template-columns: 1fr 1fr; } }
-.big-choice .btn { flex-direction: column; height: auto; padding: 20px 10px; gap: 10px; }
-.big-choice svg { width: 24px; height: 24px; color: var(--signal); }
 .toggle { appearance: none; width: 42px; height: 24px; border-radius: 12px; background: #34425f; position: relative; cursor: pointer; flex: none; transition: background .15s; }
 .toggle::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .15s; }
 .toggle:checked { background: var(--beam); }
@@ -373,12 +369,6 @@ textarea { height: auto; min-height: 110px; padding: 10px 12px; resize: vertical
 .avatar .star { position: absolute; top: -3px; right: -3px; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
   background: #ffd166; color: #3a2a00; box-shadow: 0 0 0 3px var(--night); z-index: 2; }
 .avatar .star svg { width: 13px; height: 13px; }
-.send-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.send-head h2 { min-width: 0; }
-.btn.pin { flex: none; gap: 6px; }
-.btn.pin svg { width: 15px; height: 15px; color: var(--dim); }
-.btn.pin.on { border-color: rgba(255, 209, 102, .5); color: #ffd166; }
-.btn.pin.on svg { color: #ffd166; }
 
 /* My devices that are offline: dimmed, still there to recognise (tap for "last seen" or to forget it). */
 .peer.offline { opacity: .5; animation-name: arrive; }
@@ -607,3 +597,20 @@ img.dev { display: block; object-fit: contain; pointer-events: none; -webkit-use
 .done-check { position: absolute; width: 26px; height: 26px; margin: 0; border-radius: 50%; background: #4ade9a; display: grid; place-items: center;
   transform: translate(-50%, -50%); box-shadow: 0 0 0 3px var(--night), 0 4px 14px rgba(74, 222, 154, .45); pointer-events: none; }
 .done-check svg { width: 16px; height: 16px; fill: none; stroke: #062417; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+
+/* The send menu: the device at the top, then rows like Settings. */
+.send-top { display: flex; align-items: center; gap: 14px; margin: 2px 0 18px; }
+.send-pic { width: 56px; height: 56px; border-radius: 50%; background: var(--card, #172136); border: 1px solid var(--line); display: grid; place-items: center; flex: none; }
+.send-pic img.dev { width: 46px; height: 46px; }
+.send-pic > svg { width: 26px; height: 26px; color: var(--signal); }
+.send-name { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.send-name b { font-size: 19px; line-height: 1.25; color: var(--paper); overflow-wrap: anywhere; }
+.send-name small { font-size: 12.5px; color: var(--dim); }
+.send-star { appearance: none; flex: none; width: 44px; height: 44px; border-radius: 50%; border: 0; background: rgba(255, 255, 255, .06); color: var(--dim); display: grid; place-items: center; cursor: pointer; transition: background-color .12s, color .12s; }
+.send-star svg { width: 22px; height: 22px; }
+.send-star:hover { background: rgba(255, 255, 255, .1); color: var(--paper); }
+.send-star.on, .send-star.on:hover { color: #ffd166; }
+.send-star:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+.card .send-rows .nav > span { font-size: 15px; }
+/* Row icons sit in a blue tile with a blue drawing, the same as the phone app (the plain row-icon grey was overriding it). */
+.card .nav .ico svg { color: var(--signal); }

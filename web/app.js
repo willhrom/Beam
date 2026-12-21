@@ -15,6 +15,9 @@ if (nativeKind) document.body.classList.add("native-" + nativeKind);
 
 // ---------- small utils ----------
 const enc = new TextEncoder();
+// Beam's server. In a browser that's where this page came from; the Mac and Windows apps carry their
+// own copy of the page (so the window works with no internet) and tell it where the server is.
+const SERVER = (/^(https:\/\/[\w.-]+|http:\/\/(localhost|127\.0\.0\.1))(:\d+)?$/.test(window.beamServer || "") ? window.beamServer : location.origin).replace(/\/$/, "");
 // Messages from the server or another device: anything that isn't a JSON object is ignored, not thrown.
 const parseMsg = (s) => { try { const m = JSON.parse(s); return m && typeof m === "object" ? m : null; } catch { return null; } };
 const b64 = (buf) => {
@@ -153,7 +156,7 @@ const Id = {
       const kp = await crypto.subtle.generateKey(EC, true, ["sign", "verify"]);
       const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
       const fresh = { priv: await crypto.subtle.importKey("jwk", jwk, EC, false, ["sign"]), pub: b64(await crypto.subtle.exportKey("spki", kp.publicKey)), jwk };
-      const old = await idbGet("identity");
+      const old = await idbGet("identity").catch(() => null);   // the apps' own copy of the page may have no browser database
       // Already set up here with the old kind of key: keep using it until the account has moved to the new one.
       if (old && old.priv) { this.pending = fresh; return this.use(old); }
       native.postMessage({ op: "saveIdentity", jwk: JSON.stringify(jwk) });
@@ -260,7 +263,7 @@ function connect(force) {
   if (!force && ws && (ws.readyState === 0 || ws.readyState === 1)) return; // already connected or connecting
   if (ws) { const old = ws; old.onclose = old.onmessage = null; try { old.close(); } catch {} }
   S.replaced = false;
-  const url = location.origin.replace(/^http/, "ws") + "/ws";
+  const url = SERVER.replace(/^http/, "ws") + "/ws";
   const sock = (ws = new WebSocket(url));
   sock.onmessage = (e) => { if (sock !== ws || e.data === "pong") return; const m = parseMsg(e.data); if (m) onServer(m).catch((err) => console.error(err)); };
   sock.onclose = (e) => {
@@ -877,7 +880,7 @@ async function downloadInbox(t) {
   const it = t.items[0];
   let w = null;
   try {
-    const r = await fetch(`/api/inbox/${encodeURIComponent(t.inbox.id)}?t=${encodeURIComponent(t.inbox.dl)}`, { cache: "no-store" });
+    const r = await fetch(`${SERVER}/api/inbox/${encodeURIComponent(t.inbox.id)}?t=${encodeURIComponent(t.inbox.dl)}`, { cache: "no-store" });
     if (!r.ok || !r.body) throw new Error("gone");
     w = makeWriter(t, it, 0);
     const reader = r.body.getReader();
@@ -1123,7 +1126,7 @@ function shortcutSheet() {
 async function renderShortcutKey(m) {
   if (!S.scOpen || !$("#scBody")) return;
   if (!m.key) { $("#scBody").innerHTML = '<p>The Shortcut is turned off. Any iPhone set up before can\'t send any more.</p><div class="actions"><button class="btn primary" id="scDone">Done</button></div>'; $("#scDone").onclick = closeSheet; return; }
-  const url = location.origin + "/?sc=" + m.key;
+  const url = SERVER + "/?sc=" + m.key;
   if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
   let svg = "";
   if (window.qrcode) { const q = qrcode(0, "M"); q.addData(url); q.make(); svg = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); }
@@ -1135,7 +1138,7 @@ async function renderShortcutKey(m) {
 }
 // On the iPhone: the steps to build the Shortcut, with each value ready to copy.
 function shortcutSetup(key) {
-  const base = location.origin;
+  const base = SERVER;
   const devices = `${base}/api/sc/devices?key=${key}`;
   const sendUrl = `${base}/api/sc/send?key=${key}`;
   const copy = (id, label, value) => `<div class="sc-copy"><span>${label}</span><div><input type="text" readonly value="${esc(value)}" id="${id}"><button class="btn ghost small" data-copy-from="${id}">Copy</button></div></div>`;
@@ -1194,7 +1197,7 @@ async function renderGuestLink(m) {
     $("#gmake").onclick = () => wsSend({ t: "guest-link" });
     return;
   }
-  const url = location.origin + "/?g=" + m.token;
+  const url = SERVER + "/?g=" + m.token;
   if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
   let svg = "";
   if (window.qrcode) { const q = qrcode(0, "M"); q.addData(url); q.make(); svg = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); }
@@ -1987,6 +1990,8 @@ function byFavorite(peers) {
 
 // ---------- UI ----------
 const ICONS = {
+  many: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7.5V5.5a2 2 0 0 1 2-2h6l4 4v9a2 2 0 0 1-2 2h-2M4 10.5a2 2 0 0 1 2-2h5l4 4v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg>',
+  starLine: '<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.6 2.6 5.3 5.8.85-4.2 4.1 1 5.8L12 16.9l-5.2 2.75 1-5.8-4.2-4.1 5.8-.85z"/></svg>',
   phone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 4a1.5 1.5 0 0 1 1.5 -1.5h6a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1 -1.5 1.5h-6a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M11 18.5h2"/></svg>',
   laptop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.5a1.5 1.5 0 0 1 1.5 -1.5h11a1.5 1.5 0 0 1 1.5 1.5v8h-14z"/><path d="M2.5 17.5h19l-1 1.5h-17z"/></svg>',
   desktop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5a1.5 1.5 0 0 1 1.5 -1.5h14a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1 -1.5 1.5h-14a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M12 16v3.5M8.5 20h7"/></svg>',
@@ -2721,14 +2726,28 @@ function closeSheet() {
 }
 $("#sheet").addEventListener("click", (e) => { if (e.target.id === "sheet") closeSheet(); });
 
+// The "what do you want to send?" menu, laid out like Settings: the device's picture and name at the top
+// (with a star to pin it), then three rows. pic is the circle's contents; pinId is null for "several devices".
+function sendMenu(pic, name, sub, pinId) {
+  const star = (on) => `<button class="send-star ${on ? "on" : ""}" id="pin" aria-label="${on ? "Unpin from the top" : "Pin to the top"}" title="${on ? "Unpin" : "Pin to the top"}">${on ? ICONS.star : ICONS.starLine}</button>`;
+  openSheet(`<div class="send-top"><span class="send-pic">${pic}</span><span class="send-name"><small>Send to</small><b>${name}</b>${sub ? `<small>${sub}</small>` : ""}</span>${pinId ? star(isFav(pinId)) : ""}</div>
+    <div class="group send-rows">
+      <button class="nav" id="pickFiles"><i class="ico">${ICONS.file}</i><span>Files or photos</span>${CHEV}</button>
+      <button class="nav" id="pickFolder"><i class="ico">${ICONS.folder}</i><span>A folder</span>${CHEV}</button>
+      <button class="nav" id="pickText"><i class="ico">${ICONS.text}</i><span>Text or link</span>${CHEV}</button>
+    </div>`);
+  if (pinId) $("#pin").onclick = (e) => {
+    toggleFav(pinId);
+    const on = isFav(pinId), b = e.currentTarget;
+    b.outerHTML = star(on);
+    const nb = $("#pin"); nb.onclick = b.onclick; nb.animate([{ transform: "scale(1.25)" }, { transform: "scale(1)" }], { duration: 260, easing: "cubic-bezier(.3,1.6,.5,1)" });
+    toast(on ? "Pinned to the top" : "Unpinned");
+  };
+}
+
 // "Send to several devices": pick what to send, then tick the devices.
 function chooseWhatMany() {
-  openSheet(`<h2>Send to several devices</h2>
-    <div class="big-choice">
-      <button class="btn ghost" id="pickFiles">${ICONS.file}Files or photos</button>
-      <button class="btn ghost" id="pickFolder">${ICONS.folder}A folder</button>
-      <button class="btn ghost" id="pickText">${ICONS.text}Text or link</button>
-    </div>`);
+  sendMenu(ICONS.many, "Several devices", null, null);
   const pick = (folder) => () => {
     closeSheet();
     const inp = $(folder ? "#folderPick" : "#filePick");
@@ -2751,13 +2770,7 @@ function chooseWhat(peerId) {
   const p = S.peers.find((x) => x.id === peerId);
   if (!p) { const o = (S.offline || []).find((x) => x.id === peerId); if (o) offlineDevice(o); return; }
   if (S.pending) { const v = S.pending; S.pending = null; closeSheet(); render(); return sendItems(p, v.files || [], v.text || null); }
-  openSheet(`<div class="send-head"><h2>Send to ${esc(p.name)}</h2><button class="btn ghost small pin ${isFav(p.id) ? "on" : ""}" id="pin">${ICONS.star}${isFav(p.id) ? "Pinned" : "Pin to top"}</button></div>
-    <div class="big-choice">
-      <button class="btn ghost" id="pickFiles">${ICONS.file}Files or photos</button>
-      <button class="btn ghost" id="pickFolder">${ICONS.folder}A folder</button>
-      <button class="btn ghost" id="pickText">${ICONS.text}Text or link</button>
-    </div>`);
-  $("#pin").onclick = () => { toggleFav(p.id); const on = isFav(p.id); $("#pin").classList.toggle("on", on); $("#pin").innerHTML = ICONS.star + (on ? "Pinned" : "Pin to top"); toast(on ? p.name + " pinned to the top" : p.name + " unpinned"); };
+  sendMenu(devIcon(p), esc(p.name), p.model ? esc(p.model) : null, p.id);
   const pick = (folder) => () => {
     closeSheet();
     const inp = $(folder ? "#folderPick" : "#filePick");
@@ -2937,11 +2950,6 @@ function settingsPage(title, body, onOpen) {
 function bindSettingInputs() {
   document.querySelectorAll("#sheet input.toggle, #nm").forEach((el) => el.addEventListener("change", saveSettings));
 }
-function receivingSummary() {
-  const where = native ? (S.saveDir ? S.saveDir.name : "Downloads") : store.get("saveDirName", null) || (canSaveToDisk ? "Downloads" : "Save as each arrives");
-  return `Saves to ${esc(where)}. Auto-accept ${S.autoAccept ? "on" : "off"}`;
-}
-
 function showSettings() {
   S.inSettings = true;
   const pairedN = Object.keys(S.paired).length;
@@ -2952,7 +2960,7 @@ function showSettings() {
     <h3>This device</h3>
     <div class="group">
       <label class="opt field"><i class="ico">${SET_ICONS.name}</i><span>Name</span><input type="text" id="nm" maxlength="40" value="${esc(S.name)}" aria-label="Device name"></label>
-      ${navRow("rxPage", "receive", "Receiving", receivingSummary())}
+      ${navRow("rxPage", "receive", "Receiving")}
       ${navRow("pairPage", "pair", "Paired devices", pairedN ? pairedN + " paired" : "Send with someone else's device")}
     </div>
 
@@ -2966,8 +2974,8 @@ function showSettings() {
 
     <h3>Help</h3>
     <div class="group">
-      ${navRow("hist", "history", "Transfer history", "What this device sent and received")}
-      ${navRow("ctest", "test", "Test connection", "Server, relay and your devices")}
+      ${navRow("hist", "history", "Transfer history")}
+      ${navRow("ctest", "test", "Test connection")}
       ${native ? navRow("upd", "update", "Check for updates", `<span id="appVer">${S.appVersion ? "Version " + esc(S.appVersion) : "Beam for " + (nativeKind === "windows" ? "Windows" : "Mac")}</span>`) : ""}
     </div>
     <p class="hint">Device code ${shortId(Id.id)}</p>
@@ -3370,7 +3378,7 @@ function showPeople() {
 
 // The code rides in the part of the link after "#", which browsers never send to any server, so it
 // doesn't end up in server or proxy logs. The app removes it from the address bar as soon as it opens.
-const inviteLink = (user, code) => `${location.origin}/#join=${encodeURIComponent(user)}~${encodeURIComponent(code)}`;
+const inviteLink = (user, code) => `${SERVER}/#join=${encodeURIComponent(user)}~${encodeURIComponent(code)}`;
 function showInvite(m) {
   S.inviteOpen = true;
   const link = inviteLink(m.user, m.code);
