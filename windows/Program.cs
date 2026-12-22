@@ -1613,16 +1613,17 @@ namespace Beam
         sealed class Command : IExplorerCommand
         {
             static readonly Guid Name = new Guid("0d4f6a3e-2c7b-4e59-9f1a-6b2e8c5d7a10");
-            public int GetTitle(IShellItemArray items, out IntPtr name) { name = Marshal.StringToCoTaskMemUni("Send with Beam"); return S_OK; }
+            public int GetTitle(IShellItemArray items, out IntPtr name) { Log("explorer asked for the menu title"); name = Marshal.StringToCoTaskMemUni("Send with Beam"); return S_OK; }
             public int GetIcon(IShellItemArray items, out IntPtr icon) { icon = Marshal.StringToCoTaskMemUni($"{Environment.ProcessPath},0"); return S_OK; }
             public int GetToolTip(IShellItemArray items, out IntPtr tip) { tip = IntPtr.Zero; return E_NOTIMPL; }
             public int GetCanonicalName(out Guid guid) { guid = Name; return S_OK; }
-            public int GetState(IShellItemArray items, bool okToBeSlow, out uint state) { state = 0; /* ECS_ENABLED */ return S_OK; }
+            public int GetState(IShellItemArray items, bool okToBeSlow, out uint state) { Log("explorer asked if the menu item is shown"); state = 0; /* ECS_ENABLED */ return S_OK; }
             public int GetFlags(out uint flags) { flags = 0; /* ECF_DEFAULT */ return S_OK; }
             public int EnumSubCommands(out IntPtr e) { e = IntPtr.Zero; return E_NOTIMPL; }
 
             public int Invoke(IShellItemArray items, object bindCtx)
             {
+                Log("explorer clicked the menu item");
                 var paths = new List<string>();
                 try
                 {
