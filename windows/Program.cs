@@ -391,6 +391,35 @@ namespace Beam
             return s != null ? new Icon(s) : SystemIcons.Application;
         }
 
+        /// <summary>This PC's IPv4 addresses on its local networks, the ones with a router first.</summary>
+        static List<string> LanAddresses()
+        {
+            var first = new List<string>();
+            var rest = new List<string>();
+            try
+            {
+                foreach (var n in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (n.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up || n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+                    try
+                    {
+                        var props = n.GetIPProperties();
+                        foreach (var a in props.UnicastAddresses)
+                        {
+                            if (a.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                            var ip = a.Address.ToString();
+                            if (ip.StartsWith("127.") || ip.StartsWith("169.254.")) continue;
+                            (props.GatewayAddresses.Count > 0 ? first : rest).Add(ip);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            first.AddRange(rest);
+            return first;
+        }
+
         async Task InitWeb()
         {
             var dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam", "WebView2");
@@ -398,6 +427,9 @@ namespace Beam
             {
                 // Keep the connection alive while the window is hidden.
                 AdditionalBrowserArguments = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
+                    // Use this PC's real local address to connect. By default it's hidden behind a made-up ".local" name
+                    // that many networks don't pass along, which pushes transfers onto the relay.
+                    + " --disable-features=WebRtcHideLocalIpsWithMdns"
             };
             try
             {
@@ -787,7 +819,9 @@ namespace Beam
                         var list = new List<DeviceInfo>();
                         foreach (var x in dv.EnumerateArray())
                             list.Add(new DeviceInfo(x.GetProperty("id").GetString(), x.GetProperty("name").GetString(),
-                                x.TryGetProperty("kind", out var kd) ? kd.GetString() : "web", x.TryGetProperty("mine", out var mn) && mn.ValueKind == JsonValueKind.True));
+                                x.TryGetProperty("kind", out var kd) ? kd.GetString() : "web", x.TryGetProperty("mine", out var mn) && mn.ValueKind == JsonValueKind.True,
+                                x.TryGetProperty("look", out var lk) && lk.ValueKind == JsonValueKind.String ? lk.GetString() : null,
+                                x.TryGetProperty("model", out var md) && md.ValueKind == JsonValueKind.String ? md.GetString() : null));
                         Devices = list;
                     }
                     if (picker != null && !picker.IsDisposed) picker.SetDevices(Devices, online, SignedIn);
@@ -1037,9 +1071,31 @@ namespace Beam
                 case "checkUpdates":
                     updater.CheckNow(true);
                     break;
+                case "lanIps":
+                    Js($"beamNative.lanIps({JsonSerializer.Serialize(LanAddresses())})");
+                    break;
                 case "getSaveDir":
                     SendSaveDir();
                     break;
+                case "pickItems":
+                {
+                    // The page asked for a folder to send: Windows' own picker (no browser upload warning),
+                    // then real folder handles back to the page, the same way a shared folder arrives.
+                    var token = id;
+                    string chosenDir = null;
+                    using (var dlg = new FolderBrowserDialog { Description = "Choose a folder to send", UseDescriptionForTitle = true, ShowNewFolderButton = false })
+                        if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.SelectedPath)) chosenDir = dlg.SelectedPath;
+                    if (chosenDir == null || env == null || web.CoreWebView2 == null) break;
+                    try
+                    {
+                        var full = Path.GetFullPath(chosenDir);
+                        var h = env.CreateWebFileSystemDirectoryHandle(full, CoreWebView2FileSystemHandlePermission.ReadOnly);
+                        handed.Add(full);
+                        web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { op = "picked", id = token, paths = new[] { full } }), new List<object> { h });
+                    }
+                    catch (Exception ex) { Program.CrashLog("pickItems", ex); }
+                    break;
+                }
                 case "pickSaveDir":
                     using (var dlg = new FolderBrowserDialog
                     {
@@ -1875,7 +1931,7 @@ namespace Beam
         }
     }
 
-    public record DeviceInfo(string Id, string Name, string Kind, bool Mine);
+    public record DeviceInfo(string Id, string Name, string Kind, bool Mine, string Look = null, string Model = null);
 
     /// <summary>
     /// The small "Send to…" card for things shared from Windows (Share window, right-click,
@@ -1949,24 +2005,64 @@ namespace Beam
             SetForegroundWindow(Handle);
         }
 
-        const int Cols = 4;
+        // ---- layout: one row per device, full names, scrolls when there are many ----
+        const int MaxRows = 6;
+        int scroll;                         // first visible row
+        int rowH, listTop, listH, cardW;
+        readonly ToolTip tip = new ToolTip { InitialDelay = 250, ReshowDelay = 100 };
+        string tipFor;
+        static readonly Dictionary<string, Bitmap> pics = new();
+
+        static Bitmap Pic(DeviceInfo d)
+        {
+            string look = d.Look;
+            if (string.IsNullOrEmpty(look)) look = d.Kind switch
+            {
+                "android" => "android", "iphone" or "phone" => "iphone", "ipad" or "tablet" => "ipad", "mac" => "macbook",
+                "chromebook" => "chromebook", "allinone" => "pcallinone", "mini" or "studio" => "minipc", "tower" => "pctower",
+                "windows" or "desktop" => "pcdesktop", "laptop" => "pclaptop", "web" or "guest" => "browser", _ => "browser",
+            };
+            lock (pics)
+            {
+                if (pics.TryGetValue(look, out var bmp)) return bmp;
+                try
+                {
+                    using var st = typeof(SharePicker).Assembly.GetManifestResourceStream("Beam.dev/dev_" + look + ".png")
+                                ?? typeof(SharePicker).Assembly.GetManifestResourceStream("Beam.dev/dev_browser.png");
+                    bmp = st == null ? null : new Bitmap(st);
+                }
+                catch { bmp = null; }
+                pics[look] = bmp;
+                return bmp;
+            }
+        }
+
+        string Sub(DeviceInfo d) => !string.IsNullOrWhiteSpace(d.Model) ? d.Model : d.Mine ? "My device" : "Nearby";
+
         void Relayout()
         {
             if (!IsHandleCreated) return;
-            int pad = S(20), tileW = S(92), tileH = S(104), gap = S(6);
-            int cols = Math.Max(1, Math.Min(Cols, devices.Count));
-            int w = Math.Max(S(340), pad * 2 + cols * tileW + (cols - 1) * gap);
-            int rows = devices.Count == 0 ? 0 : (devices.Count + Cols - 1) / Cols;
-            int top = S(78);
-            int body = rows == 0 ? S(64) : rows * tileH + (rows - 1) * gap;
-            int h = top + body + S(66);
+            int pad = S(20);
+            rowH = S(64);
+            // wide enough for the longest name (up to a limit), so names are read in full where they can be
+            int longest = 0;
+            using (var gm = CreateGraphics())
+            using (var f = new Font("Segoe UI Semibold", 14.5f * K, FontStyle.Regular, GraphicsUnit.Pixel))
+                foreach (var d in devices) longest = Math.Max(longest, (int)Math.Ceiling(gm.MeasureString(d.Name, f).Width));
+            cardW = Math.Max(S(380), Math.Min(S(560), pad * 2 + S(44) + S(14) + longest + S(14) + S(30) + S(8)));
+            int shown = Math.Min(MaxRows, Math.Max(devices.Count, 0));
+            scroll = Math.Max(0, Math.Min(scroll, Math.Max(0, devices.Count - MaxRows)));
+            listTop = S(84);
+            listH = devices.Count == 0 ? S(72) : shown * rowH;
+            int h = listTop + listH + S(14) + S(66);
+            int w = cardW;
             hits.Clear();
-            int rowW = cols * tileW + (cols - 1) * gap, x0 = (w - rowW) / 2;
-            for (int i = 0; i < devices.Count; i++)
-                hits.Add((new Rectangle(x0 + (i % Cols) * (tileW + gap), top + (i / Cols) * (tileH + gap), tileW, tileH), devices[i].Id));
-            cancelR = new Rectangle(w - pad - S(84), h - S(50), S(84), S(34));
-            sendR = new Rectangle(cancelR.X - S(8) - S(chosen.Count > 1 ? 130 : 84), h - S(50), S(chosen.Count > 1 ? 130 : 84), S(34));
-            openR = new Rectangle(pad - S(8), h - S(50), S(120), S(34));
+            for (int i = 0; i < shown && scroll + i < devices.Count; i++)
+                hits.Add((new Rectangle(pad - S(8), listTop + i * rowH, w - pad * 2 + S(16), rowH - S(4)), devices[scroll + i].Id));
+            cancelR = new Rectangle(w - pad - S(88), h - S(52), S(88), S(36));
+            int sendW = S(chosen.Count > 1 ? 150 : 96);
+            sendR = new Rectangle(cancelR.X - S(8) - sendW, h - S(52), sendW, S(36));
+            openR = new Rectangle(pad - S(8), h - S(52), S(120), S(36));
             if (Size != new Size(w, h))
             {
                 var c = Visible ? new Point(Left + Width / 2, Top + Height / 2) : Point.Empty;
@@ -1976,95 +2072,113 @@ namespace Beam
             Invalidate();
         }
 
-        static string Glyph(string kind) => kind switch
+        protected override void OnMouseWheel(MouseEventArgs e)
         {
-            "android" or "iphone" or "phone" => "",
-            "mac" or "chromebook" or "laptop" => "",
-            "windows" or "desktop" => "",
-            "ipad" or "tablet" => "",
-            "allinone" => "\uE7F4",                     // monitor
-            "mini" or "studio" or "tower" => "\uE977",  // PC
-            _ => "",
-        };
+            if (devices.Count <= MaxRows) return;
+            int next = Math.Max(0, Math.Min(devices.Count - MaxRows, scroll + (e.Delta > 0 ? -1 : 1)));
+            if (next != scroll) { scroll = next; Relayout(); }
+        }
 
-        static Font IconFont(float px)
+        void EnsureVisible(int i)
         {
-            foreach (var name in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
-            {
-                var f = new Font(name, px, FontStyle.Regular, GraphicsUnit.Pixel);
-                if (f.Name == name) return f;
-                f.Dispose();
-            }
-            return new Font("Segoe UI Symbol", px, FontStyle.Regular, GraphicsUnit.Pixel);
+            if (i < scroll) scroll = i; else if (i >= scroll + MaxRows) scroll = i - MaxRows + 1;
+            Relayout();
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             g.Clear(Raised);
             int pad = S(20);
-            using var h1 = new Font("Segoe UI Semibold", 16 * K, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var h1 = new Font("Segoe UI Semibold", 17 * K, FontStyle.Regular, GraphicsUnit.Pixel);
             using var body = new Font("Segoe UI", 13 * K, FontStyle.Regular, GraphicsUnit.Pixel);
-            using var bold = new Font("Segoe UI Semibold", 13 * K, FontStyle.Regular, GraphicsUnit.Pixel);
-            using var small = new Font("Segoe UI", 11.5f * K, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var name = new Font("Segoe UI Semibold", 14.5f * K, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var bold = new Font("Segoe UI Semibold", 13.5f * K, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var small = new Font("Segoe UI", 12 * K, FontStyle.Regular, GraphicsUnit.Pixel);
             using var paper = new SolidBrush(Paper);
             using var dim = new SolidBrush(Dim);
             using var one = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
-            using var center = new StringFormat(StringFormatFlags.NoWrap) { Alignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
+            using var left = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
             using var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
 
-            g.DrawString("Send " + what, h1, paper, new RectangleF(pad, S(18), Width - pad * 2, S(24)), one);
-            g.DrawString((size != null ? size + ". " : "") + (chosen.Count == 0 ? "Pick one device or several." : "Pick more, or Send."), body, dim, new RectangleF(pad, S(44), Width - pad * 2, S(20)), one);
+            g.DrawString("Send " + what, h1, paper, new RectangleF(pad, S(18), Width - pad * 2, S(28)), one);
+            g.DrawString((size != null ? size + ". " : "") + (chosen.Count == 0 ? "Pick one device or several." : "Pick more, or Send."), body, dim, new RectangleF(pad, S(48), Width - pad * 2, S(22)), one);
 
             if (devices.Count == 0)
             {
                 string msg = !signedIn && online ? "Sign in to Beam to send." : !online ? "Connecting to Beam…" : "Looking for devices…";
-                g.DrawString(msg, body, dim, new RectangleF(pad, S(78), Width - pad * 2, S(56)), mid);
+                g.DrawString(msg, body, dim, new RectangleF(pad, listTop, Width - pad * 2, listH), mid);
             }
-            using var iconFont = IconFont(25 * K);
-            for (int i = 0; i < hits.Count && i < devices.Count; i++)
+            // The list sits in one rounded box, like the app's setting groups.
+            if (devices.Count > 0)
             {
-                var (r, id) = hits[i];
-                var d = devices[i];
-                bool hot = hover == id || focusIndex == i || chosen.Contains(id);
-                float dia = S(60);
-                var circle = new RectangleF(r.X + (r.Width - dia) / 2, r.Y + S(4), dia, dia);
-                using (var fill = new SolidBrush(hot ? Raised2 : Color.FromArgb(19, 28, 46))) g.FillEllipse(fill, circle);
-                using (var ring = new Pen(chosen.Contains(id) ? Signal : hot ? Color.FromArgb(180, Signal) : d.Mine ? Color.FromArgb(140, Signal) : Line, S(chosen.Contains(id) ? 2.5f : 1.5f))) g.DrawEllipse(ring, circle);
-                if (chosen.Contains(id))
+                var box = new Rectangle(pad - S(8), listTop, Width - pad * 2 + S(16), listH - S(4));
+                using var bp = Pill(box, S(14));
+                using (var bf = new SolidBrush(Color.FromArgb(19, 28, 46))) g.FillPath(bf, bp);
+                using (var bl = new Pen(Line, 1)) g.DrawPath(bl, bp);
+                var clip = g.Clip;
+                g.SetClip(bp, System.Drawing.Drawing2D.CombineMode.Intersect);
+                for (int i = 0; i < hits.Count && scroll + i < devices.Count; i++)
                 {
-                    // tick badge
-                    var badge = new RectangleF(circle.Right - S(18), circle.Bottom - S(18), S(18), S(18));
-                    using var bb = new SolidBrush(Beam);
-                    g.FillEllipse(bb, badge);
-                    using var tp = new Pen(Color.White, S(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-                    float bx = badge.X, by = badge.Y, bs = S(18);
-                    g.DrawLines(tp, new[] { new PointF(bx + bs * 0.28f, by + bs * 0.52f), new PointF(bx + bs * 0.45f, by + bs * 0.7f), new PointF(bx + bs * 0.74f, by + bs * 0.34f) });
+                    var (r, id) = hits[i];
+                    var d = devices[scroll + i];
+                    bool sel = chosen.Contains(id);
+                    bool hot = hover == id || focusIndex == scroll + i;
+                    if (sel || hot)
+                        using (var hb = new SolidBrush(sel ? Color.FromArgb(40, 47, 107, 255) : Raised2)) g.FillRectangle(hb, box.X, r.Y, box.Width, r.Height + S(4));
+                    if (i > 0) using (var dl = new Pen(Color.FromArgb(120, Line), 1)) g.DrawLine(dl, box.X + S(70), r.Y, box.Right, r.Y);
+                    float dia = S(44);
+                    var circle = new RectangleF(r.X + S(16), r.Y + (r.Height - dia) / 2, dia, dia);
+                    using (var fill = new SolidBrush(Raised)) g.FillEllipse(fill, circle);
+                    using (var ring = new Pen(sel ? Signal : d.Mine ? Color.FromArgb(140, Signal) : Line, S(sel ? 2f : 1.2f))) g.DrawEllipse(ring, circle);
+                    var pic = Pic(d);
+                    if (pic != null) g.DrawImage(pic, new RectangleF(circle.X + S(5), circle.Y + S(5), dia - S(10), dia - S(10)));
+                    float tx = circle.Right + S(14), tw = box.Right - S(46) - tx;
+                    g.DrawString(d.Name, name, paper, new RectangleF(tx, r.Y + S(9), tw, S(22)), one);
+                    using var tag = new SolidBrush(d.Mine ? Signal : Dim);
+                    g.DrawString(Sub(d), small, tag, new RectangleF(tx, r.Y + S(32), tw, S(18)), one);
+                    // selection mark on the right
+                    var mark = new RectangleF(box.Right - S(36), r.Y + (r.Height - S(22)) / 2, S(22), S(22));
+                    if (sel)
+                    {
+                        using var bb = new SolidBrush(Beam);
+                        g.FillEllipse(bb, mark);
+                        using var tp = new Pen(Color.White, S(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                        float bx = mark.X, by = mark.Y, bs = mark.Width;
+                        g.DrawLines(tp, new[] { new PointF(bx + bs * 0.28f, by + bs * 0.52f), new PointF(bx + bs * 0.45f, by + bs * 0.7f), new PointF(bx + bs * 0.74f, by + bs * 0.34f) });
+                    }
+                    else using (var mp = new Pen(Color.FromArgb(hot ? 200 : 110, Dim), S(1.5f))) g.DrawEllipse(mp, mark);
                 }
-                g.DrawString(Glyph(d.Kind), iconFont, paper, circle, mid);
-                g.DrawString(d.Name, bold, paper, new RectangleF(r.X, circle.Bottom + S(8), r.Width, S(18)), center);
-                using var tag = new SolidBrush(d.Mine ? Signal : Dim);
-                g.DrawString(d.Mine ? "My device" : "Nearby", small, tag, new RectangleF(r.X, circle.Bottom + S(26), r.Width, S(16)), center);
+                g.Clip = clip;
+                if (devices.Count > MaxRows)
+                {
+                    // small scroll bar
+                    float th = (float)(listH - S(20)) * MaxRows / devices.Count;
+                    float ty = listTop + S(8) + (float)(listH - S(20) - th) * scroll / Math.Max(1, devices.Count - MaxRows);
+                    using var sb = new SolidBrush(Color.FromArgb(120, Dim));
+                    g.FillRectangle(sb, box.Right - S(5), ty, S(3), th);
+                }
             }
 
             // footer
-            using (var line = new Pen(Line, 1)) g.DrawLine(line, 0, Height - S(64), Width, Height - S(64));
+            using (var line = new Pen(Line, 1)) g.DrawLine(line, 0, Height - S(66), Width, Height - S(66));
             using (var link = new SolidBrush(hover == "open" ? Paper : Signal))
                 g.DrawString("Open Beam", bold, link, openR, mid);
-            using (var path = Pill(cancelR, S(8)))
+            using (var path = Pill(cancelR, S(10)))
             {
                 using var b = new SolidBrush(hover == "cancel" ? Raised2 : Raised);
                 g.FillPath(b, path);
-                using var p = new Pen(Line, 1);
-                g.DrawPath(p, path);
+                using var pn = new Pen(Line, 1);
+                g.DrawPath(pn, path);
             }
             g.DrawString("Cancel", bold, paper, cancelR, mid);
             if (chosen.Count > 0)
             {
-                using var path = Pill(sendR, S(8));
-                using var b = new SolidBrush(hover == "send" ? Color.FromArgb(74, 128, 255) : Beam);
+                using var path = Pill(sendR, S(10));
+                using var b = new LinearGradientBrush(sendR, hover == "send" ? Color.FromArgb(93, 142, 255) : Color.FromArgb(74, 128, 255), hover == "send" ? Color.FromArgb(59, 117, 255) : Beam, 90f);
                 g.FillPath(b, path);
                 using var white = new SolidBrush(Color.White);
                 g.DrawString(chosen.Count > 1 ? $"Send to {chosen.Count} devices" : "Send", bold, white, sendR, mid);
@@ -2096,9 +2210,13 @@ namespace Beam
         {
             var h = HitTest(e.Location);
             if (h != hover) { hover = h; Cursor = h != null ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            // Full name (and model) as a tip, for names too long for the row.
+            var dev = h == null ? null : devices.Find(x => x.Id == h);
+            string t = dev == null ? null : dev.Name + (string.IsNullOrWhiteSpace(dev.Model) ? "" : "\n" + dev.Model);
+            if (t != tipFor) { tipFor = t; if (t == null) tip.Hide(this); else tip.Show(t, this, e.X + S(14), e.Y + S(18), 4000); }
         }
 
-        protected override void OnMouseLeave(EventArgs e) { hover = null; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { hover = null; tipFor = null; tip.Hide(this); Invalidate(); }
 
         protected override void OnMouseClick(MouseEventArgs e)
         {
@@ -2120,8 +2238,8 @@ namespace Beam
         {
             if (e.KeyCode == Keys.Escape) { Finish(null); return; }
             if (devices.Count == 0) return;
-            if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Tab) focusIndex = (focusIndex + 1) % devices.Count;
-            else if (e.KeyCode == Keys.Left) focusIndex = (focusIndex - 1 + devices.Count) % devices.Count;
+            if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Down || e.KeyCode == Keys.Tab) { focusIndex = (focusIndex + 1) % devices.Count; EnsureVisible(focusIndex); }
+            else if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Up) { focusIndex = (focusIndex - 1 + devices.Count) % devices.Count; EnsureVisible(focusIndex); }
             else if (e.KeyCode == Keys.Space && focusIndex >= 0) { var id = devices[focusIndex].Id; if (!chosen.Remove(id)) chosen.Add(id); multiTouched = true; Relayout(); return; }
             else if (e.KeyCode == Keys.Enter) { if (chosen.Count > 0) Finish(new List<string>(chosen)); else if (focusIndex >= 0) Finish(new List<string> { devices[focusIndex].Id }); return; }
             else return;
@@ -2147,6 +2265,8 @@ namespace Beam
             done = true;
             Hide();
             focusIndex = -1;
+            scroll = 0;
+            tipFor = null; tip.Hide(this);
             chosen.Clear();
             multiTouched = false;
             if (ids != null && ids.Count > 0) Picked?.Invoke(ids);

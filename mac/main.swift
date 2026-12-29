@@ -1458,6 +1458,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     return false
   }
 
+  /// This Mac's IPv4 addresses on its local networks.
+  static func lanAddresses() -> [String] {
+    var out: [String] = []
+    var head: UnsafeMutablePointer<ifaddrs>? = nil
+    guard getifaddrs(&head) == 0 else { return out }
+    defer { freeifaddrs(head) }
+    var next = head
+    while let p = next {
+      next = p.pointee.ifa_next
+      guard let addr = p.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+      let flags = Int32(bitPattern: p.pointee.ifa_flags)
+      guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+      var host = [CChar](repeating: 0, count: 256)
+      guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+      let ip = String(cString: host)
+      if !ip.hasPrefix("169.254.") && !out.contains(ip) { out.append(ip) }
+    }
+    return out
+  }
+
   func buildWindow() {
     let config = WKWebViewConfiguration()
     // Tell the page what this Mac is, before any of its code runs, so other devices show the right icon.
@@ -1467,6 +1487,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     config.userContentController.add(self, name: "beam")
     config.userContentController.addScriptMessageHandler(FileReader(self), contentWorld: .page, name: "beamFile")
     config.websiteDataStore = .default()
+    // Let transfers use this Mac's real local address. By default WebKit hides it, which can push transfers
+    // between two computers on the same network onto the relay. Skipped if this macOS doesn't have the setting.
+    let hideAddresses = NSSelectorFromString("_setICECandidateFilteringEnabled:")
+    if config.preferences.responds(to: hideAddresses) { _ = config.preferences.perform(hideAddresses, with: nil) } // nil = off
     if #available(macOS 14.0, *) {
       config.preferences.inactiveSchedulingPolicy = .none // keep running while hidden
     }
@@ -1820,6 +1844,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
       js("beamNative.appVersion('1.0.\(Updater.current)')")
     case "checkUpdates":
       updater.check(loud: true)
+    case "lanIps":
+      let ips = Self.lanAddresses().map { q($0) }.joined(separator: ",")
+      js("beamNative.lanIps([\(ips)])")
     case "getSaveDir":
       sendSaveDir()
     case "pickSaveDir":

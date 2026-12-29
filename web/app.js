@@ -556,15 +556,68 @@ function gathered(pc, ms = 2500) {
   });
 }
 
+// Browsers hide this computer's local address behind a made-up "….local" name. Many networks (offices above
+// all) don't pass those names along, so two computers side by side can't find each other and end up on the
+// relay. The Mac and Windows apps know the real local addresses, so Beam adds them to its connection details,
+// which are signed and only go to the device it's connecting to.
+let lanWait = null;
+function lanIps() {
+  if (!native) return Promise.resolve([]);
+  return new Promise((res) => {
+    const prev = lanWait;
+    const done = (list) => { clearTimeout(timer); if (lanWait === done) lanWait = null; if (prev) prev(list); res(list); };
+    const timer = setTimeout(() => done([]), 800); // an older app that doesn't answer
+    lanWait = done;
+    native.postMessage({ op: "lanIps" });
+  });
+}
+function withLan(sdp, ips) {
+  const good = [...new Set(ips)].filter((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)).slice(0, 6);
+  if (!good.length) return sdp;
+  const out = [];
+  for (const line of sdp.split("\r\n")) {
+    out.push(line);
+    const m = /^(a=candidate:\S+ \d+ udp )(\d+) \S+\.local (\d+ typ host.*)$/i.exec(line);
+    if (m) good.forEach((ip, i) => out.push(`${m[1]}${Math.max(1, m[2] - i - 1)} ${ip} ${m[3]}`));
+  }
+  return out.join("\r\n");
+}
+/** This side's connection details, ready to sign and send. */
+async function localSdp(pc) {
+  const [ips] = await Promise.all([lanIps(), gathered(pc)]);
+  return pc.localDescription ? withLan(pc.localDescription.sdp, ips) : "";
+}
+/** True when both devices reach the internet from the same address, so they're on the same network. */
+function sameNetwork(pc) {
+  const pub = (d) => new Set([...((d && d.sdp) || "").matchAll(/^a=candidate:\S+ \d+ udp \d+ (\S+) \d+ typ srflx/gim)].map((m) => m[1]));
+  const a = pub(pc && pc.localDescription), b = pub(pc && pc.remoteDescription);
+  return [...a].some((x) => b.has(x));
+}
+
 function closePc(t) {
   try { t.pc && t.pc.close(); } catch {}
   t.pc = null;
   t.dc = null;
+  if (t.relayWatch) { clearInterval(t.relayWatch); t.relayWatch = 0; }
 }
 
 // ---------- sending ----------
 async function sendItems(peer, files, text, opts = {}) {
   if (files.length > MAX_ITEMS - 1) { toast(`Sending the first ${MAX_ITEMS - 1} files. Send the rest separately`); files = files.slice(0, MAX_ITEMS - 1); }
+  // Check every file can actually be read first. A file that was moved, deleted or is still locked would
+  // otherwise break the transfer partway and leave it retrying the same file over and over.
+  if (files.length) {
+    const okList = new Array(files.length).fill(true);
+    for (let i = 0; i < files.length; i += 24) {
+      await Promise.all(files.slice(i, i + 24).map(async (f, k) => { try { if (f.size > 0) await f.slice(0, 1).arrayBuffer(); } catch { okList[i + k] = false; } }));
+    }
+    const bad = okList.filter((x) => !x).length;
+    if (bad) {
+      files = files.filter((_, i) => okList[i]);
+      toast(bad === 1 ? "Skipped 1 file that couldn't be found or read" : `Skipped ${bad} files that couldn't be found or read`);
+      if (!files.length && !text) return;
+    }
+  }
   const items = files.map((f) => { const it = { name: cleanName(f.name), size: f.size, type: f.type || "application/octet-stream" }; const p = cleanPath(relPathOf(f)); if (p) it.path = p; if (f.beamMtime) it.mtime = f.beamMtime; if (f.beamCtime) it.ctime = f.beamCtime; return it; });
   const blobs = files.slice();
   // Where each file lives on this computer (Mac/Windows only), so a restart can reopen it.
@@ -616,9 +669,8 @@ async function connectOut(t, mode) {
   dc.onclose = () => { if (live()) dropped(t, gen); };
   pc.onconnectionstatechange = () => { if (live() && pc.connectionState === "failed") dropped(t, gen); };
   await pc.setLocalDescription(await pc.createOffer());
-  await gathered(pc);
-  if (!live()) return;
-  const sdp = pc.localDescription.sdp;
+  const sdp = await localSdp(pc);
+  if (!live() || !sdp) return;
   const data = { k: mode, tid: t.tid, gen, sdp, sig: await Id.sign(`beam-${mode}|${t.tid}|${t.peer.id}|${sdp}`), pub: Id.pub };
   if (mode === "offer") {
     // The file list, names and sizes, sender name and synced-folder label are signed too (sig2 over
@@ -654,7 +706,13 @@ async function pump(t, gen, i0, off0) {
     let off = i === i0 ? off0 : 0;
     dc.send(JSON.stringify({ t: "file", i, off }));
     while (off < blob.size) {
-      const slab = new Uint8Array(await blob.slice(off, off + 16 * CHUNK).arrayBuffer());
+      let slab;
+      try { slab = new Uint8Array(await blob.slice(off, off + 16 * CHUNK).arrayBuffer()); }
+      catch {
+        // The file went missing or got locked while sending. Stop clearly rather than retrying it forever.
+        if (live()) { fail(t, `Couldn't read "${t.items[i].name}". It may have been moved or deleted`); }
+        return;
+      }
       for (let p = 0; p < slab.length; p += CHUNK) {
         if (!live()) return;
         if (dc.bufferedAmount > HIGH_WATER) await waitLow();
@@ -912,9 +970,8 @@ async function answerConn(t, sdp, gen) {
   pc.ondatachannel = (e) => setupReceive(t, e.channel, gen);
   await pc.setRemoteDescription({ type: "offer", sdp });
   await pc.setLocalDescription(await pc.createAnswer());
-  await gathered(pc);
-  if (!live()) return;
-  const mine = pc.localDescription.sdp;
+  const mine = await localSdp(pc);
+  if (!live() || !mine) return;
   wsSend({ t: "signal", to: t.peer.id, data: { k: "answer", tid: t.tid, gen, sdp: mine, sig: await Id.sign(`beam-answer|${t.tid}|${t.peer.id}|${mine}`), pub: Id.pub } });
 }
 
@@ -1559,6 +1616,21 @@ async function viaRelay(pc) {
 /** Resolves true to send, false to stop. Asks once per transfer (a resume over the relay doesn't ask again). */
 async function relayGate(t, pc) {
   t.relay = await viaRelay(pc);
+  // The relay path often connects first, a moment before the direct one is ready. Give the connection a few
+  // seconds to move onto the direct path before calling this a relay transfer (and asking about it).
+  for (let i = 0; i < 12 && t.relay; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (t.pc !== pc) break;
+    t.relay = await viaRelay(pc);
+  }
+  // If it's still on the relay, keep looking: when a direct path opens up later, stop counting it as relay.
+  if (t.relay && !t.relayWatch) {
+    t.relayWatch = setInterval(async () => {
+      if (!t.pc || ["done", "failed"].includes(t.state)) { clearInterval(t.relayWatch); t.relayWatch = 0; return; }
+      const r = await viaRelay(t.pc);
+      if (!r) { t.relay = false; renderTx(t); clearInterval(t.relayWatch); t.relayWatch = 0; }
+    }, 3000);
+  }
   renderTx(t);
   if (!t.relay || t.relayOk || !store.get("relayAsk", true)) return true;
   // Sent by a synced or drop folder: nobody's there to ask, so go ahead and say so.
@@ -1589,6 +1661,9 @@ function askRelay(t) {
       <i class="ico big">${SET_ICONS.test}</i>
       <h2>Send through the relay?</h2>
       <p><b>${esc(t.peer.name)}</b> can't be reached directly from this network, so ${t.total ? `these <b>${fmtSize(t.total)}</b> would` : "this would"} go through Beam's relay server instead.</p>
+      <p>${sameNetwork(t.pc)
+        ? "Both devices are on the same internet connection, but something is keeping them apart. If one is a Mac, check that Beam is on in System Settings → Privacy &amp; Security → Local Network. Otherwise the network or a firewall is blocking it."
+        : "They're on different internet connections, and at least one of those networks blocks direct transfers."}</p>
       <ul class="drop-notes">
         <li>It stays end-to-end encrypted: the relay only passes along scrambled data and can't read it.</li>
         <li>It's usually slower than a direct connection.</li>
@@ -1831,6 +1906,8 @@ window.beamNative = {
   syncReady(sid, ok) { syncAccepted(sid, ok); },
   // Which of the offered files this computer needs (indices into the list it was asked about).
   syncNeed(n, from, sid, need) { wsSend({ t: "signal", to: from, data: { k: "sync-need", sid, n, need: Array.isArray(need) ? need : [] } }); },
+  // Mac and Windows apps: this computer's addresses on its local networks.
+  lanIps(list) { if (lanWait) lanWait(Array.isArray(list) ? list.map(String) : []); },
   // Mac and Windows apps report their version (shown in Settings → About).
   appVersion(v) { S.appVersion = String(v || ""); const el = $("#appVer"); if (el) el.textContent = "Version " + S.appVersion; },
   // Mac and Windows apps: where received files go (the folder picker lives in the app).
@@ -1884,7 +1961,7 @@ if (nativeKind === "windows") {
       for (let k = 0; k < hs.length; k++) { try { files[e.data.have[k]] = await hs[k].getFile(); } catch {} }
       return done(files);
     }
-    if (!e.data || (e.data.op !== "share" && e.data.op !== "dropSend" && e.data.op !== "syncSend")) return;
+    if (!e.data || (e.data.op !== "share" && e.data.op !== "dropSend" && e.data.op !== "syncSend" && e.data.op !== "picked")) return;
     const files = [];
     const paths = Array.isArray(e.data.paths) ? e.data.paths : [];
     // base: where the shared folder is on disk, so each file's own place is known (for a restart).
@@ -1903,6 +1980,7 @@ if (nativeKind === "windows") {
         else { const f = await h.getFile(); if (src) f.beamSrc = src; files.push(f); }
       } catch {}
     }
+    if (e.data.op === "picked") { const cb = pickWait[e.data.id]; delete pickWait[e.data.id]; if (cb && files.length) cb(files); return; }
     if (e.data.op === "syncSend") {
       // Same order as the handles: where each file sits inside the synced folder, and when it was changed.
       (e.data.meta || []).forEach((m, i) => { const f = files[i]; if (!f) return; try { f.beamPath = (m.path ? m.path + "/" : "") + f.name; f.beamMtime = m.mtime; f.beamCtime = m.ctime; } catch {} });
@@ -1915,7 +1993,7 @@ if (nativeKind === "windows") {
 function nativeStatus() {
   if (!native) return;
   const busy = [...S.tx.values()].some((t) => !["done", "failed", "asking"].includes(t.state));
-  const peers = S.peers.map((p) => ({ id: p.id, name: p.name, kind: p.form || p.kind, mine: !!p.mine || (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) }));
+  const peers = S.peers.map((p) => ({ id: p.id, name: p.name, kind: p.form || p.kind, look: LOOKS.includes(p.look) ? p.look : lookFor(p.kind, p.form, null, p.model), model: p.model || undefined, mine: !!p.mine || (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) }));
   const key = JSON.stringify([S.online, !!S.user, busy, peers]);
   if (key === nativeStatus.last) return;
   nativeStatus.last = key;
@@ -2743,8 +2821,10 @@ function chooseWhatMany() {
   const pick = (folder) => () => {
     closeSheet();
     const inp = $(folder ? "#folderPick" : "#filePick");
+    const go = (list) => { if (list.length) showRecipients(list, null); };
+    if (folder) return pickFolderToSend(inp, go);
     inp.value = "";
-    inp.onchange = () => { if (inp.files.length) showRecipients([...inp.files], null); };
+    inp.onchange = () => { if (inp.files.length) go([...inp.files]); };
     inp.click();
   };
   $("#pickFiles").onclick = pick(false);
@@ -2758,6 +2838,20 @@ function chooseWhatMany() {
   };
 }
 
+// Choosing a folder to send. The Windows app uses Windows' own folder picker (the browser's folder picker
+// pops up a big "Upload N files to this site?" box); everywhere else the page's file input does it.
+const pickWait = {};
+function pickFolderToSend(input, done) {
+  if (nativeKind === "windows") {
+    const id = Math.random().toString(36).slice(2);
+    pickWait[id] = done;
+    native.postMessage({ op: "pickItems", what: "folder", id });
+    return;
+  }
+  input.value = "";
+  input.onchange = () => { if (input.files.length) done([...input.files]); };
+  input.click();
+}
 function chooseWhat(peerId) {
   const p = S.peers.find((x) => x.id === peerId);
   if (!p) { const o = (S.offline || []).find((x) => x.id === peerId); if (o) offlineDevice(o); return; }
@@ -2766,8 +2860,10 @@ function chooseWhat(peerId) {
   const pick = (folder) => () => {
     closeSheet();
     const inp = $(folder ? "#folderPick" : "#filePick");
+    const go = (list) => { const peer = S.peers.find((x) => x.id === peerId); if (peer && list.length) sendItems(peer, list, null); };
+    if (folder) return pickFolderToSend(inp, go);
     inp.value = "";
-    inp.onchange = () => { const peer = S.peers.find((x) => x.id === peerId); if (peer && inp.files.length) sendItems(peer, [...inp.files], null); };
+    inp.onchange = () => { if (inp.files.length) go([...inp.files]); };
     inp.click();
   };
   $("#pickFiles").onclick = pick(false);
@@ -3121,7 +3217,7 @@ async function connectionTest() {
   const stun = S.ice.filter((x) => [].concat(x.urls).some((u) => /^stuns?:/.test(u))).map((x) => ({ urls: [].concat(x.urls).filter((u) => /^stuns?:/.test(u)) }));
   const direct = await candidatesWith(stun, false);
   const publicOk = direct.has("srflx");
-  rows.direct = row(publicOk, "Direct connection", publicOk ? "This network allows direct transfers" : direct.has("host") ? "Only to devices on this same network" : "Blocked on this network");
+  rows.direct = row(publicOk, "Direct connection", publicOk ? "Possible from this network. Whether each device can be reached is checked when you send" : direct.has("host") ? "Only to devices on this same network" : "Blocked on this network");
   draw();
 
   // 3. Relay (TURN only)
