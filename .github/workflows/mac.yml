@@ -4,7 +4,7 @@ name: Build Mac app
 on:
   push:
     branches: [main]
-    paths: ["mac/**", ".github/workflows/mac.yml"]
+    paths: ["mac/**", "web/**", ".github/workflows/mac.yml"]
   workflow_dispatch:
 
 permissions:
@@ -30,6 +30,10 @@ jobs:
           lipo -create "$RUNNER_TEMP/beam-arm64" "$RUNNER_TEMP/beam-x86" -output $APP/Contents/MacOS/Beam
           sed -e "s#__VERSION__#1.0.${{ github.run_number }}#" -e "s#__BUILD__#${{ github.run_number }}#" mac/Info.plist > $APP/Contents/Info.plist
           iconutil -c icns mac/AppIcon.iconset -o $APP/Contents/Resources/AppIcon.icns
+          # Beam's screens, built in so the window opens and works without the internet.
+          cp -R web $APP/Contents/Resources/web
+          rm -f $APP/Contents/Resources/web/_headers $APP/Contents/Resources/web/sw.js $APP/Contents/Resources/web/manifest.json
+          test -f $APP/Contents/Resources/web/index.html
           # Sign with the same certificate every build, so macOS treats each update as the same app
           # (no Keychain prompt after updates). Without the certificate, fall back to a throwaway signature.
           if [ -n "$MAC_SIGN_P12_B64" ]; then
@@ -58,17 +62,17 @@ jobs:
           echo "{\"version\": ${{ github.run_number }}, \"url\": \"https://github.com/${{ github.repository }}/releases/download/mac/Beam-mac.zip\", \"sha256\": \"$SHA\"}" > mac.json
           cat mac.json
       - name: Publish the download
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: mac
-          name: Beam for Mac (always the newest)
-          body: |
-            Download Beam-mac.zip, unzip it, and drag Beam to Applications.
-            The first time, macOS will block it because it isn't from the App Store. Run this once in Terminal:
-            xattr -cr /Applications/Beam.app
-            then open Beam. It lives in the menu bar.
-          files: |
-            Beam-mac.zip
-            mac.json
-          overwrite_files: true
-          make_latest: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          NOTES='Download Beam-mac.zip, unzip it, and drag Beam to Applications.
+          The first time, macOS will block it because it is not from the App Store. Run this once in Terminal:
+          xattr -cr /Applications/Beam.app
+          then open Beam. It lives in the menu bar.'
+          # Uploads to GitHub fail now and then, so try each file a few times. The app goes up before mac.json,
+          # which is what tells the Macs there's an update, so they never hear about one that isn't there.
+          again() { for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::Try $n failed, waiting a moment"; sleep $((n * 10)); done; return 1; }
+          gh release view mac > /dev/null 2>&1 || again gh release create mac --title "Beam for Mac (always the newest)" --notes "$NOTES" --latest=false
+          again gh release upload mac Beam-mac.zip --clobber
+          again gh release upload mac mac.json --clobber

@@ -3,7 +3,7 @@ name: Build Windows app
 on:
   push:
     branches: [main]
-    paths: ["windows/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "web/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
 
 permissions:
