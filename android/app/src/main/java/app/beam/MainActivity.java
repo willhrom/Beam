@@ -119,6 +119,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     beam.kick();
     beam.nearby.discover(true);
     render();
+    refreshPage(); // back from a system screen (battery, notifications): show what changed there
     if (beam.needLogin) showSignIn(null);
     // show any request that arrived while we were away
     for (Transfer t : beam.tx.values()) if (t.incoming && Transfer.ASKING.equals(t.state)) { showIncoming(t); break; }
@@ -301,7 +302,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     });
   }
 
-  @Override public void onChange() { render(); }
+  @Override public void onChange() { render(); refreshPage(); }
 
   @Override public void onEvent(String type, Object arg) {
     if ("incoming".equals(type)) showIncoming((Transfer) arg);
@@ -1041,12 +1042,19 @@ public class MainActivity extends Activity implements Beam.Listener {
     l.addView(help);
     l.addView(Ui.text(this, "Device code " + Crypto.shortId(beam.me.id), 12, Ui.DIM, false), Ui.margins(this, -1, -2, 2, 8, 0, 0));
 
-    self[0] = showPage("Settings", l, null);
-    // The name saves when Settings closes (so it isn't sent on every letter).
-    self[0].setOnDismissListener(d -> {
+    self[0] = showPage("Settings", l, null, this::showSettings);
+    // The name saves a moment after typing stops (so it isn't sent on every letter), or when Settings closes.
+    final Runnable saveName = () -> {
       String n = Beam.trim(name.getText().toString());
-      if (!n.isEmpty() && !n.equals(beam.prefs.name)) { beam.prefs.name = n; beam.prefs.save(); beam.updateServer(); }
+      if (!n.isEmpty() && !n.equals(beam.prefs.name)) { beam.prefs.name = n; beam.prefs.save(); openKey = pageKey(); beam.updateServer(); render(); }
+    };
+    name.addTextChangedListener(new android.text.TextWatcher() {
+      @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+      @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+      @Override public void afterTextChanged(android.text.Editable e) { beam.main.removeCallbacks(saveName); beam.main.postDelayed(saveName, 900); }
     });
+    final AlertDialog mine = self[0];
+    mine.setOnDismissListener(d -> { beam.main.removeCallbacks(saveName); saveName.run(); if (openPage == mine) openPage = null; });
   }
 
   /** A Settings page: scrolling content with Done, and a "‹ Settings" back button on sub-pages. */
@@ -1057,7 +1065,47 @@ public class MainActivity extends Activity implements Beam.Listener {
     return l;
   }
 
-  private AlertDialog showPage(String title, LinearLayout l, Runnable back) {
+  // The Settings page that's open. When something it shows changes, it's filled in again in place.
+  private AlertDialog openPage;
+  private ScrollView openScroll;
+  private Runnable openAgain;
+  private String openKey = "";
+  private boolean redrawing;
+
+  /** Everything the Settings pages show that can change while they're open. */
+  private String pageKey() {
+    StringBuilder b = new StringBuilder();
+    b.append(beam.prefs.name).append('|').append(beam.prefs.saveTreeName).append('|').append(beam.account);
+    b.append('|').append(Updater.available == null ? 0 : Updater.available.version);
+    b.append('|').append(getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()));
+    for (Prefs.Paired x : new ArrayList<>(beam.prefs.paired.values())) b.append('|').append(x.id).append(x.name);
+    for (Beam.Peer x : beam.peers) b.append("|on ").append(x.id).append(x.mine);
+    for (Beam.Peer x : beam.offlineAll) b.append("|off ").append(x.id);
+    return b.toString();
+  }
+
+  private void refreshPage() {
+    if (openPage == null || !openPage.isShowing() || openAgain == null || redrawing) return;
+    String key = pageKey();
+    if (key.equals(openKey)) return;
+    // Not while the keyboard is up: someone is typing the name. It catches up on the next change.
+    android.view.inputmethod.InputMethodManager imm = getSystemService(android.view.inputmethod.InputMethodManager.class);
+    View at = openPage.getCurrentFocus();
+    if (at instanceof EditText && imm.isAcceptingText()) return;
+    redrawing = true;
+    try { openAgain.run(); } finally { redrawing = false; }
+  }
+
+  private AlertDialog showPage(String title, LinearLayout l, Runnable back, Runnable again) {
+    openKey = pageKey();
+    if (redrawing && openPage != null && openScroll != null) {
+      int y = openScroll.getScrollY();
+      final ScrollView into = openScroll;
+      into.removeAllViews();
+      into.addView(l);
+      into.post(() -> into.scrollTo(0, y));
+      return openPage;
+    }
     ScrollView sv = new ScrollView(this);
     sv.addView(l);
     Fx.stagger(l);
@@ -1092,6 +1140,10 @@ public class MainActivity extends Activity implements Beam.Listener {
     done.setBackground(g);
     foot.addView(done, new LinearLayout.LayoutParams(0, h, 1f));
     for (int i = 0; i < foot.getChildCount(); i++) Fx.squishOnTouch(foot.getChildAt(i));
+    d.setOnDismissListener(x -> { if (openPage == d) openPage = null; });
+    openPage = d;
+    openScroll = sv;
+    openAgain = again;
     d.show();
     return d;
   }
@@ -1142,8 +1194,8 @@ public class MainActivity extends Activity implements Beam.Listener {
     ru.addView(relayUseView);
     addRow(relayGroup, ru);
     l.addView(relayGroup);
-    beam.askRelayUse();
-    self[0] = showPage("Receiving", l, this::showSettings);
+    if (!redrawing) beam.askRelayUse();
+    self[0] = showPage("Receiving", l, this::showSettings, this::receivingPage);
   }
 
   private void pairedPage() {
@@ -1188,7 +1240,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     navRow(how, "qr", "Show a pairing code", "On this phone, for someone else to enter", false, v -> { self[0].dismiss(); beam.pairShow(); });
     navRow(how, "keys", "Enter a pairing code", "From someone else's device", false, v -> { self[0].dismiss(); beam.pairJoin(); });
     l.addView(how);
-    self[0] = showPage("Paired devices", l, this::showSettings);
+    self[0] = showPage("Paired devices", l, this::showSettings, this::pairedPage);
   }
 
   private void accountPage() {
@@ -1241,7 +1293,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     navRow(out, "out", "Sign out of this phone", null, true, v -> Ui.dialog(this).setMessage("Sign out of Beam on this phone?")
         .setPositiveButton("Sign out", (d, w) -> { self[0].dismiss(); beam.logout(); }).setNegativeButton("Cancel", null).show());
     l.addView(out, Ui.margins(this, -1, -2, 0, 22, 0, 0));
-    self[0] = showPage("Account", l, this::showSettings);
+    self[0] = showPage("Account", l, this::showSettings, this::accountPage);
   }
 
   /** Lets go of the old picked folder's permission (Android only keeps a limited number). */

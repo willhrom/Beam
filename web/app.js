@@ -1326,6 +1326,7 @@ function syncSheet() {
     }));
     $("#sadd").onclick = () => { sheetOnClose = null; syncPickDevice(); };
   });
+  livePage = syncSheet;
 }
 function syncPickDevice() {
   const devs = byFavorite(S.peers).filter((p) => p.mine && (p.kind === "mac" || p.kind === "windows"));
@@ -1343,6 +1344,7 @@ function syncPickDevice() {
       syncSheet();
     }));
   });
+  livePage = syncPickDevice;
 }
 // This computer picked its folder: ask the other one to make its copy.
 function syncInvite(sid, name) {
@@ -1442,6 +1444,7 @@ function dropFoldersSheet() {
     }));
     $("#dadd").onclick = () => { sheetOnClose = null; dropPickDevice(); };
   });
+  livePage = dropFoldersSheet;
 }
 // Step 1 of adding: which device the folder sends to. Step 2 is the app's own folder picker.
 function dropPickDevice() {
@@ -1460,6 +1463,7 @@ function dropPickDevice() {
       dropFoldersSheet();
     }));
   });
+  livePage = dropPickDevice;
 }
 
 // ----- links that open themselves -----
@@ -1909,7 +1913,7 @@ window.beamNative = {
   // Mac and Windows apps: this computer's addresses on its local networks.
   lanIps(list) { if (lanWait) lanWait(Array.isArray(list) ? list.map(String) : []); },
   // Mac and Windows apps report their version (shown in Settings → About).
-  appVersion(v) { S.appVersion = String(v || ""); const el = $("#appVer"); if (el) el.textContent = "Version " + S.appVersion; },
+  appVersion(v) { S.appVersion = String(v || ""); const el = $("#appVer"); if (el) el.textContent = "Version " + S.appVersion; refreshPage(); },
   // Mac and Windows apps: where received files go (the folder picker lives in the app).
   saveDir(path, name, isDefault) {
     const before = S.saveDir;
@@ -2142,6 +2146,7 @@ const peerById = (id) => S.peers.concat(S.offline || []).find((x) => x.id === id
 const formOf = (id) => (peerById(id) || {}).form;
 
 function render() {
+  refreshPage(); // an open Settings page may show some of this
   document.body.classList.toggle("offline", !S.online);
   document.body.classList.toggle("searching", S.online && !S.peers.length);
   const acct = $("#settingsBtn");
@@ -2760,8 +2765,31 @@ function toast(msg) {
 
 // ----- sheets -----
 let sheetOnClose = null, sheetGen = 0;
+// Settings pages keep themselves current: when something they show changes (a name, a device coming online, a
+// folder starting to sync), the open page is drawn again in place, without closing it.
+let livePage = null, sheetHtml = "", redrawing = false, redrawTimer = 0;
+function refreshPage() {
+  if (!livePage || redrawTimer) return;
+  redrawTimer = setTimeout(() => {
+    redrawTimer = 0;
+    if (!livePage || $("#sheet").hidden) return;
+    // Not while typing in a box or in the middle of a click.
+    const at = document.activeElement;
+    if (at && $("#sheet").contains(at) && /^(text|password|)$/.test(at.type || "x") && /INPUT|TEXTAREA/.test(at.tagName)) return;
+    if ($("#sheet .card button:active, #sheet .card label:active")) return refreshPage();
+    const focusId = at && $("#sheet").contains(at) ? at.id : "";
+    redrawing = true;
+    try { livePage(); } finally { redrawing = false; }
+    if (focusId && document.activeElement !== at && $("#" + CSS.escape(focusId))) $("#" + CSS.escape(focusId)).focus({ preventScroll: true });
+  }, 60);
+}
 let settingsAt = 0; // how far down Settings was, for coming back to it
 function openSheet(html, onClose) {
+  // Nothing new to show? Leave the page alone (a switch the person just flipped already looks right).
+  const same = html.replace(/ checked>/g, " >");
+  if (redrawing && same === sheetHtml) return;
+  sheetHtml = same;
+  if (!redrawing) livePage = null;
   sheetGen++;
   const card = $("#sheet .card"), titleNow = () => { const h = $("#sheetBody h2"); return h ? h.textContent : ""; };
   const was = $("#sheet").hidden ? null : titleNow(), wasAt = card.scrollTop;
@@ -2789,6 +2817,7 @@ function closeSheet() {
   if (f) f();
   if (sheetGen !== gen) return; // the handler opened another sheet
   S.inSettings = false;
+  livePage = null;
   const sheet = $("#sheet");
   if (!sheet.hidden && !motionOff()) {
     const ghost = sheet.cloneNode(true);
@@ -3043,6 +3072,13 @@ function settingsPage(title, body, onOpen) {
 // Switches and the name save as soon as they change.
 function bindSettingInputs() {
   document.querySelectorAll("#sheet input.toggle, #nm").forEach((el) => el.addEventListener("change", saveSettings));
+  const nm = $("#nm");
+  if (nm && !nm.oninput) {
+    let wait = 0;
+    nm.oninput = () => { clearTimeout(wait); wait = setTimeout(() => { if (nm.isConnected) saveSettings(); }, 900); };
+    nm.onkeydown = (e) => { if (e.key === "Enter") nm.blur(); };
+    nm.onblur = () => refreshPage();
+  }
 }
 function showSettings() {
   S.inSettings = true;
@@ -3086,7 +3122,8 @@ function showSettings() {
   go("hist", showHistory);
   go("ctest", connectionTest);
   if ($("#upd")) $("#upd").onclick = () => { native.postMessage({ op: "checkUpdates" }); toast("Checking for updates…"); };
-  if (native) { native.postMessage({ op: "getSyncs" }); native.postMessage({ op: "getDropFolders" }); native.postMessage({ op: "getVersion" }); native.postMessage({ op: "getSaveDir" }); }
+  livePage = showSettings;
+  if (native && !redrawing) { native.postMessage({ op: "getSyncs" }); native.postMessage({ op: "getDropFolders" }); native.postMessage({ op: "getVersion" }); native.postMessage({ op: "getSaveDir" }); }
 }
 
 function receivingPage() {
@@ -3111,12 +3148,12 @@ function receivingPage() {
   () => {
     if ($("#sdPick")) $("#sdPick").onclick = () => native.postMessage({ op: "pickSaveDir" });
     if ($("#sdReset")) $("#sdReset").onclick = () => native.postMessage({ op: "resetSaveDir" });
-    if (native) native.postMessage({ op: "getSaveDir" });
+    if (native && !redrawing) native.postMessage({ op: "getSaveDir" });
     if ($("#sf")) $("#sf").onclick = () => pickFolder().then(() => { sheetOnClose = null; receivingPage(); }).catch(() => {});
     if ($("#nt")) $("#nt").onclick = () => Notification.requestPermission().then(() => { sheetOnClose = null; receivingPage(); });
-    flushRelay();
-    wsSend({ t: "relay-use-get" });
+    if (!redrawing) { flushRelay(); wsSend({ t: "relay-use-get" }); }
   });
+  livePage = receivingPage;
 }
 
 function pairedPage() {
@@ -3154,6 +3191,7 @@ function pairedPage() {
       pairedPage();
     }));
   });
+  livePage = pairedPage;
 }
 
 function accountPage() {
@@ -3181,6 +3219,7 @@ function accountPage() {
     $("#tfa").onclick = () => { sheetOnClose = null; showTfa(); };
     $("#sout").onclick = () => { if (confirm("Sign out of Beam on this device?")) { sheetOnClose = null; closeSheet(); wsSend({ t: "logout" }); } };
   });
+  livePage = accountPage;
 }
 
 // ----- connection test -----
