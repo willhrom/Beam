@@ -632,3 +632,10 @@ img.dev { display: block; object-fit: contain; pointer-events: none; -webkit-use
 .acct-me small { font-size: 13px; color: var(--dim); }
 .acct-badge { margin-top: 8px; font-size: 11.5px; font-weight: 700; color: var(--signal); background: rgba(92, 200, 255, .12); border-radius: 10px; padding: 3px 10px; }
 .acct-out { margin-top: 22px; }
+
+/* ---------- scrolling ---------- */
+/* Lists glide, and stop at their own ends (the page behind a pop-up stays put). */
+main, .auth, .sheet .card, .tx .text { overscroll-behavior: contain; }
+@media (prefers-reduced-motion: no-preference) {
+  main, .auth, .sheet .card, .tx .text { scroll-behavior: smooth; }
+}

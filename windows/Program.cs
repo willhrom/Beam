@@ -1966,6 +1966,7 @@ namespace Beam
             Text = "Send with Beam";
             Icon = SystemIcons.Application;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            glide.Tick += (s, e) => Glide();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -2007,7 +2008,15 @@ namespace Beam
 
         // ---- layout: one row per device, full names, scrolls when there are many ----
         const int MaxRows = 6;
-        int scroll;                         // first visible row
+        // The list scrolls by pixels and glides: `pos` is where it is, `goal` where it's heading.
+        double pos, goal;
+        int first;                          // device index of the first row in `hits`
+        double lastTick;
+        readonly System.Windows.Forms.Timer glide = new System.Windows.Forms.Timer { Interval = 10 };
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        static bool Calm => !SystemInformation.UIEffectsEnabled; // "Animation effects" off in Windows settings
+        int MaxScroll => Math.Max(0, (devices.Count - MaxRows) * rowH);
+        Rectangle ListBox2 => new Rectangle(S(12), listTop, Width - S(24), listH - S(4));
         int rowH, listTop, listH, cardW;
         readonly ToolTip tip = new ToolTip { InitialDelay = 250, ReshowDelay = 100 };
         string tipFor;
@@ -2037,6 +2046,23 @@ namespace Beam
             }
         }
 
+        /// <summary>The picture already shrunk to its size on screen, so drawing it many times a second is cheap.</summary>
+        static readonly Dictionary<(Bitmap, int), Bitmap> smalls = new();
+        static Bitmap Small(DeviceInfo d, int px)
+        {
+            var full = Pic(d);
+            if (full == null || px <= 0) return null;
+            if (smalls.TryGetValue((full, px), out var b)) return b;
+            b = new Bitmap(px, px, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(b))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(full, new Rectangle(0, 0, px, px));
+            }
+            return smalls[(full, px)] = b;
+        }
+
         string Sub(DeviceInfo d) => !string.IsNullOrWhiteSpace(d.Model) ? d.Model : d.Mine ? "My device" : "Nearby";
 
         void Relayout()
@@ -2051,14 +2077,12 @@ namespace Beam
                 foreach (var d in devices) longest = Math.Max(longest, (int)Math.Ceiling(gm.MeasureString(d.Name, f).Width));
             cardW = Math.Max(S(380), Math.Min(S(560), pad * 2 + S(44) + S(14) + longest + S(14) + S(30) + S(8)));
             int shown = Math.Min(MaxRows, Math.Max(devices.Count, 0));
-            scroll = Math.Max(0, Math.Min(scroll, Math.Max(0, devices.Count - MaxRows)));
+            goal = Math.Max(0, Math.Min(goal, MaxScroll));
+            pos = Math.Max(0, Math.Min(pos, MaxScroll));
             listTop = S(84);
             listH = devices.Count == 0 ? S(72) : shown * rowH;
             int h = listTop + listH + S(14) + S(66);
             int w = cardW;
-            hits.Clear();
-            for (int i = 0; i < shown && scroll + i < devices.Count; i++)
-                hits.Add((new Rectangle(pad - S(8), listTop + i * rowH, w - pad * 2 + S(16), rowH - S(4)), devices[scroll + i].Id));
             cancelR = new Rectangle(w - pad - S(88), h - S(52), S(88), S(36));
             int sendW = S(chosen.Count > 1 ? 150 : 96);
             sendR = new Rectangle(cancelR.X - S(8) - sendW, h - S(52), sendW, S(36));
@@ -2069,20 +2093,58 @@ namespace Beam
                 Size = new Size(w, h);
                 if (Visible) Location = new Point(c.X - w / 2, c.Y - h / 2);
             }
+            PlaceRows();
             Invalidate();
+        }
+
+        /// <summary>Where each row is right now (only the ones showing, including any partly scrolled off).</summary>
+        void PlaceRows()
+        {
+            hits.Clear();
+            if (rowH <= 0) return;
+            int y = (int)Math.Round(pos);
+            first = y / rowH;
+            for (int i = first; i < devices.Count && i * rowH - y < listH; i++)
+                hits.Add((new Rectangle(S(12), listTop + i * rowH - y, Width - S(24), rowH - S(4)), devices[i].Id));
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            if (devices.Count <= MaxRows) return;
-            int next = Math.Max(0, Math.Min(devices.Count - MaxRows, scroll + (e.Delta > 0 ? -1 : 1)));
-            if (next != scroll) { scroll = next; Relayout(); }
+            // One wheel notch (120) moves a row and a half; touchpads send small amounts, which add up smoothly.
+            ScrollTo(goal - e.Delta / 120.0 * rowH * 1.5);
         }
 
         void EnsureVisible(int i)
         {
-            if (i < scroll) scroll = i; else if (i >= scroll + MaxRows) scroll = i - MaxRows + 1;
-            Relayout();
+            if (i * rowH < goal) ScrollTo(i * rowH);
+            else if ((i + 1) * rowH > goal + MaxRows * rowH) ScrollTo((i + 1 - MaxRows) * rowH);
+        }
+
+        void ScrollTo(double y)
+        {
+            goal = Math.Max(0, Math.Min(MaxScroll, y));
+            if (goal == pos) return;
+            if (Calm) { pos = goal; Moved(); return; }
+            if (!glide.Enabled) { lastTick = clock.Elapsed.TotalMilliseconds; glide.Start(); }
+        }
+
+        void Glide()
+        {
+            double now = clock.Elapsed.TotalMilliseconds, dt = Math.Min(50, now - lastTick);
+            lastTick = now;
+            pos += (goal - pos) * (1 - Math.Exp(-dt / 55)); // same speed whatever the frame rate
+            if (Math.Abs(goal - pos) < 0.5) { pos = goal; glide.Stop(); }
+            Moved();
+        }
+
+        void Moved()
+        {
+            PlaceRows();
+            // The row under a still pointer changes as the list moves.
+            var h = HitTest(PointToClient(Cursor.Position));
+            if (h != hover) { hover = h; Cursor = h != null ? Cursors.Hand : Cursors.Default; }
+            if (tipFor != null) { tipFor = null; tip.Hide(this); }
+            Invalidate(ListBox2);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2121,21 +2183,21 @@ namespace Beam
                 using (var bl = new Pen(Line, 1)) g.DrawPath(bl, bp);
                 var clip = g.Clip;
                 g.SetClip(bp, System.Drawing.Drawing2D.CombineMode.Intersect);
-                for (int i = 0; i < hits.Count && scroll + i < devices.Count; i++)
+                for (int i = 0; i < hits.Count && first + i < devices.Count; i++)
                 {
                     var (r, id) = hits[i];
-                    var d = devices[scroll + i];
+                    var d = devices[first + i];
                     bool sel = chosen.Contains(id);
-                    bool hot = hover == id || focusIndex == scroll + i;
+                    bool hot = hover == id || focusIndex == first + i;
                     if (sel || hot)
                         using (var hb = new SolidBrush(sel ? Color.FromArgb(40, 47, 107, 255) : Raised2)) g.FillRectangle(hb, box.X, r.Y, box.Width, r.Height + S(4));
-                    if (i > 0) using (var dl = new Pen(Color.FromArgb(120, Line), 1)) g.DrawLine(dl, box.X + S(70), r.Y, box.Right, r.Y);
+                    if (first + i > 0) using (var dl = new Pen(Color.FromArgb(120, Line), 1)) g.DrawLine(dl, box.X + S(70), r.Y, box.Right, r.Y);
                     float dia = S(44);
                     var circle = new RectangleF(r.X + S(16), r.Y + (r.Height - dia) / 2, dia, dia);
                     using (var fill = new SolidBrush(Raised)) g.FillEllipse(fill, circle);
                     using (var ring = new Pen(sel ? Signal : d.Mine ? Color.FromArgb(140, Signal) : Line, S(sel ? 2f : 1.2f))) g.DrawEllipse(ring, circle);
-                    var pic = Pic(d);
-                    if (pic != null) g.DrawImage(pic, new RectangleF(circle.X + S(5), circle.Y + S(5), dia - S(10), dia - S(10)));
+                    var pic = Small(d, S(34));
+                    if (pic != null) g.DrawImage(pic, new Rectangle((int)circle.X + S(5), (int)circle.Y + S(5), S(34), S(34)));
                     float tx = circle.Right + S(14), tw = box.Right - S(46) - tx;
                     g.DrawString(d.Name, name, paper, new RectangleF(tx, r.Y + S(9), tw, S(22)), one);
                     using var tag = new SolidBrush(d.Mine ? Signal : Dim);
@@ -2157,7 +2219,7 @@ namespace Beam
                 {
                     // small scroll bar
                     float th = (float)(listH - S(20)) * MaxRows / devices.Count;
-                    float ty = listTop + S(8) + (float)(listH - S(20) - th) * scroll / Math.Max(1, devices.Count - MaxRows);
+                    float ty = listTop + S(8) + (float)((listH - S(20) - th) * pos / Math.Max(1, MaxScroll));
                     using var sb = new SolidBrush(Color.FromArgb(120, Dim));
                     g.FillRectangle(sb, box.Right - S(5), ty, S(3), th);
                 }
@@ -2199,7 +2261,7 @@ namespace Beam
 
         string HitTest(Point pt)
         {
-            foreach (var (r, id) in hits) if (r.Contains(pt)) return id;
+            if (ListBox2.Contains(pt)) foreach (var (r, id) in hits) if (r.Contains(pt)) return id;
             if (cancelR.Contains(pt)) return "cancel";
             if (chosen.Count > 0 && sendR.Contains(pt)) return "send";
             if (openR.Contains(pt)) return "open";
@@ -2265,7 +2327,8 @@ namespace Beam
             done = true;
             Hide();
             focusIndex = -1;
-            scroll = 0;
+            glide.Stop();
+            pos = goal = 0;
             tipFor = null; tip.Hide(this);
             chosen.Clear();
             multiTouched = false;

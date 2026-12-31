@@ -2760,8 +2760,12 @@ function toast(msg) {
 
 // ----- sheets -----
 let sheetOnClose = null, sheetGen = 0;
+let settingsAt = 0; // how far down Settings was, for coming back to it
 function openSheet(html, onClose) {
   sheetGen++;
+  const card = $("#sheet .card"), titleNow = () => { const h = $("#sheetBody h2"); return h ? h.textContent : ""; };
+  const was = $("#sheet").hidden ? null : titleNow(), wasAt = card.scrollTop;
+  if (was === "Settings") settingsAt = wasAt;
   // Pages reached from Settings share one layout: a "‹ Settings" link at the top, the panel stays put
   // (no jumping as pages change height), and Done sits at the bottom.
   const inSet = !!S.inSettings;
@@ -2772,6 +2776,9 @@ function openSheet(html, onClose) {
   $("#sheet .card").classList.toggle("settings", inSet);
   $("#sheet .card").classList.remove("asking");
   $("#sheet").hidden = false;
+  // A new page starts at the top. The same page drawn again keeps its place, and so does going back to Settings.
+  const now = titleNow();
+  card.scrollTo({ top: was === null ? 0 : now === was ? wasAt : now === "Settings" ? settingsAt : 0, behavior: "instant" });
   sheetOnClose = onClose || null;
   if (head) $("#pgBack").onclick = () => { const f = sheetOnClose; sheetOnClose = null; if (f) f(); showSettings(); };
 }
