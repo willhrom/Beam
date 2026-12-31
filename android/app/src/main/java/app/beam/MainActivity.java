@@ -984,7 +984,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     // Who's signed in (tap for PIN and sign out)
     LinearLayout who = Ui.row(this);
     who.setGravity(Gravity.CENTER_VERTICAL);
-    who.setBackground(Ui.round(Ui.BG, Ui.dp(this, 14)));
+    who.setBackground(Ui.round(0x0AFFFFFF, Ui.dp(this, 14))); // same box as the groups below
     who.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
     String nm = beam.account == null ? "?" : beam.account.optString("name", beam.account.optString("username", "?")).trim();
     TextView av = Ui.text(this, nm.isEmpty() ? "?" : nm.substring(0, 1).toUpperCase(), 16, Color.WHITE, true);
@@ -1010,6 +1010,8 @@ public class MainActivity extends Activity implements Beam.Listener {
     name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
     name.setTextColor(Ui.TEXT);
     name.setBackground(null);
+    name.setTextSize(15); // like the other rows
+    name.setPadding(0, 0, 0, 0);
     name.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
     LinearLayout nameRow = Ui.row(this);
     nameRow.setGravity(Gravity.CENTER_VERTICAL);

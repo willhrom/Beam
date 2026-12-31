@@ -20,6 +20,7 @@
   </style>
   <style name="BeamDialog" parent="android:Theme.DeviceDefault.Dialog.Alert">
     <item name="android:windowAnimationStyle">@style/BeamDialogAnim</item>
+    <item name="android:windowBackground">@drawable/beam_dialog_bg</item>
     <item name="android:colorAccent">#5CC8FF</item>
   </style>
   <color name="bg">#0f1626</color>
