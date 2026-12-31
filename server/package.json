@@ -8,7 +8,6 @@
   },
   "keywords": [],
   "author": "",
-  "license": "UNLICENSED",
   "private": true,
   "devDependencies": {
     "wrangler": "^4.162.0"

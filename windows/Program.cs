@@ -2654,6 +2654,9 @@ namespace Beam
         RectangleF accR, decR, openR;
         string hover, pressed;
         static readonly List<RequestCard> Open = new List<RequestCard>();
+        /// <summary>How many requests are waiting in the top-right corner. The progress card sits below them.</summary>
+        public static int Waiting => Open.Count;
+        public static event Action StackChanged;
         static bool Calm => !SystemInformation.UIEffectsEnabled;
         float K => DeviceDpi / 96f;
 
@@ -2668,6 +2671,7 @@ namespace Beam
             Open.Add(card);
             card.Slot = Open.Count - 1;
             card.Appear();
+            StackChanged?.Invoke();
             try { System.Media.SystemSounds.Asterisk.Play(); } catch { }
         }
 
@@ -2755,6 +2759,7 @@ namespace Beam
         {
             if (!Open.Remove(this)) return;
             for (int i = 0; i < Open.Count; i++) Open[i].MoveTo(i);
+            StackChanged?.Invoke();
             if (Calm) { Close(); return; }
             endAt = clock.Elapsed.TotalMilliseconds;
             fromX = Location.X;
@@ -3053,6 +3058,7 @@ namespace Beam
         readonly Stopwatch clock = Stopwatch.StartNew();
         double enterAt = -1, leaveAt = -1, popAt = -1, shakeAt = -1, lastStep, activeSince = -1;
         int baseX, baseY;
+        double restY = -1;    // where the card rests right now (eases toward baseY when requests come and go)
         public event Action Clicked;
 
         public ProgressPopup()
@@ -3066,6 +3072,24 @@ namespace Beam
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
             hideTimer.Tick += (s, e) => { hideTimer.Stop(); SlideAway(); };
             anim.Tick += (s, e) => Step();
+            RequestCard.StackChanged += Restack;
+        }
+
+        /// <summary>Top-right corner, the same place requests appear, just below any that are waiting.</summary>
+        void Place()
+        {
+            var area = Screen.PrimaryScreen.WorkingArea;
+            int m = (int)(14 * K);
+            baseX = area.Right - (int)(332 * K) - m;
+            baseY = area.Top + m + RequestCard.Waiting * ((int)(142 * K) + (int)(10 * K));
+        }
+
+        void Restack()
+        {
+            if (!Visible) return;
+            Place();
+            if (Calm) { restY = baseY; Location = new Point(baseX, baseY); }
+            else if (!anim.Enabled) anim.Start();
         }
 
         protected override bool ShowWithoutActivation => true;
@@ -3118,10 +3142,8 @@ namespace Beam
             if (newState == "done") pct = 1;
             state = newState;
             dir = newDir;
-            var area = Screen.PrimaryScreen.WorkingArea;
-            int w = (int)(332 * K), h = (int)(78 * K), m = (int)(14 * K);
-            baseX = area.Right - w - m;
-            baseY = area.Bottom - h - m;
+            int w = (int)(332 * K), h = (int)(78 * K);
+            Place();
             if (Width != w || Height != h)
             {
                 Size = new Size(w, h);
@@ -3141,12 +3163,12 @@ namespace Beam
             }
             if (!Visible || leaveAt >= 0)
             {
-                // Slide up and fade in (or come back if it was on its way out).
-                if (!Visible) { shownPct = pct; Opacity = Calm ? 1 : 0; Location = new Point(baseX, baseY + (Calm ? 0 : (int)(28 * K))); Show(); }
+                // Slide down from the top edge and fade in (or come back if it was on its way out).
+                if (!Visible) { shownPct = pct; restY = baseY; Opacity = Calm ? 1 : 0; Location = new Point(baseX, baseY - (Calm ? 0 : (int)(28 * K))); Show(); }
                 leaveAt = -1;
                 enterAt = Calm ? -1 : Now;
             }
-            if (Calm) { shownPct = pct; Location = new Point(baseX, baseY); Opacity = 1; }
+            if (Calm) { shownPct = pct; restY = baseY; Location = new Point(baseX, baseY); Opacity = 1; }
             if (!anim.Enabled && !Calm) anim.Start();
             if (Now - lastStep > 500) shownPct = pct; // animation timer not ticking: don't let the bar lag
             Invalidate();
@@ -3166,19 +3188,22 @@ namespace Beam
         {
             if (!Visible) { anim.Stop(); enterAt = leaveAt = shakeAt = -1; return; }
             double now = Now;
-            int x = baseX, y = baseY;
+            restY += (baseY - restY) * 0.22; // glide when the requests above come or go
+            if (Math.Abs(baseY - restY) < 0.5) restY = baseY;
+            int rest = (int)Math.Round(restY);
+            int x = baseX, y = rest;
             double opacity = 1;
             if (enterAt >= 0)
             {
                 double t = Math.Min(1, (now - enterAt) / 420);
-                y = baseY + (int)Math.Round((1 - EaseOutBack(t)) * 28 * K);
+                y = rest - (int)Math.Round((1 - EaseOutBack(t)) * 28 * K);
                 opacity = EaseOutCubic(Math.Min(1, t * 1.6));
                 if (t >= 1) enterAt = -1;
             }
             if (leaveAt >= 0)
             {
                 double t = Math.Min(1, (now - leaveAt) / 260);
-                y = baseY + (int)Math.Round(EaseInCubic(t) * 22 * K);
+                y = rest - (int)Math.Round(EaseInCubic(t) * 22 * K);
                 opacity = 1 - EaseOutCubic(t);
                 if (t >= 1) { leaveAt = -1; anim.Stop(); Hide(); Opacity = 1; return; }
             }
@@ -3195,7 +3220,7 @@ namespace Beam
             if (Math.Abs(pct - shownPct) < 0.0005) shownPct = pct;
             Invalidate();
             bool running = state == "active";
-            bool busy = enterAt >= 0 || leaveAt >= 0 || shakeAt >= 0 || shownPct != pct || (popAt >= 0 && now - popAt <= 700);
+            bool busy = enterAt >= 0 || leaveAt >= 0 || shakeAt >= 0 || restY != baseY || shownPct != pct || (popAt >= 0 && now - popAt <= 700);
             // Only the "waiting" arc is moving: ~25 fps, and gentler still once it's been waiting a while.
             anim.Interval = busy ? 15 : (activeSince >= 0 && now - activeSince > 20000 ? 80 : 40);
             if (!busy && !running) anim.Stop();

@@ -2034,8 +2034,8 @@ function progressFinal(t) {
     op: "progress", show: true, state: done ? "done" : "failed", dir: t.dir, pct: done ? 1 : t.total ? Math.min(1, shownDone(t) / t.total) : 0,
     title: done ? (t.dir === "in" ? "Received " : "Sent ") + what : (t.dir === "in" ? "Didn't receive " : "Didn't send ") + what,
     detail: done ? (t.dir === "in" ? "From " : "To ") + t.peer.name : t.reason || "Something went wrong",
-    // On Windows the "Received" notification appears in the same corner, so step aside for it.
-    hold: done ? (t.dir === "in" && nativeKind === "windows" ? 0 : 3000) : 5000,
+    // On a Mac the system's "Received" notification appears in the same corner, so step aside for it.
+    hold: done ? (t.dir === "in" && nativeKind === "mac" ? 0 : 3000) : 5000,
   });
 }
 

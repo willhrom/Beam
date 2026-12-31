@@ -14,4 +14,4 @@ You need an invite from the owner to use Beam.
 
 ---
 
-Copyright © 2026 Will. All rights reserved. See [LICENSE](LICENSE).
+Third-party components are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

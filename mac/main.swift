@@ -192,6 +192,9 @@ final class ProgressPopup {
   var shownState = ""
   var showing = false
   var gen = 0
+  /// Height taken by requests waiting in the same corner; this card sits below them.
+  var stackAbove: () -> CGFloat = { 0 }
+  var glideUntil = Date.distantPast
   var calm: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   let blue = NSColor(red: 0.36, green: 0.78, blue: 1, alpha: 1)
 
@@ -280,7 +283,22 @@ final class ProgressPopup {
 
   func target() -> NSRect {
     let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
-    return NSRect(x: area.maxX - panel.frame.width - 16, y: area.minY + 16, width: panel.frame.width, height: panel.frame.height)
+    let size = panel.frame.size
+    return NSRect(x: area.maxX - size.width - 16, y: area.maxY - 12 - size.height - stackAbove(), width: size.width, height: size.height)
+  }
+
+  /// Requests above came or went: glide to the new spot.
+  func restack() {
+    guard showing else { return }
+    let to = target()
+    if calm { panel.setFrame(to, display: true); return }
+    glideUntil = Date().addingTimeInterval(0.35)
+    NSAnimationContext.runAnimationGroup { ctx in
+      ctx.duration = 0.32
+      ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+      panel.animator().setFrame(to, display: true)
+      panel.animator().alphaValue = 1
+    }
   }
 
   func set(show: Bool, title newTitle: String, detail newDetail: String, pct: Double, state: String, dir: String, hold: Int) {
@@ -357,9 +375,9 @@ final class ProgressPopup {
         panel.alphaValue = 1
         panel.orderFrontRegardless()
       } else {
-        // Slide up from just below the corner and fade in, with a little overshoot.
+        // Slide down from just above the corner and fade in, with a little overshoot.
         panel.alphaValue = 0
-        panel.setFrame(to.offsetBy(dx: 0, dy: -26), display: true)
+        panel.setFrame(to.offsetBy(dx: 0, dy: 26), display: true)
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
           ctx.duration = 0.42
@@ -368,7 +386,7 @@ final class ProgressPopup {
           panel.animator().alphaValue = 1
         }
       }
-    } else if panel.frame.origin != to.origin && panel.alphaValue >= 1 {
+    } else if panel.frame.origin != to.origin && panel.alphaValue >= 1 && Date() > glideUntil {
       panel.setFrame(to, display: true)
     }
     if ended {
@@ -378,7 +396,7 @@ final class ProgressPopup {
     }
   }
 
-  /// Slide down a little and fade out.
+  /// Slide up a little and fade out.
   func slideAway() {
     hideWork?.cancel()
     guard showing else { return }
@@ -394,7 +412,7 @@ final class ProgressPopup {
     NSAnimationContext.runAnimationGroup({ ctx in
       ctx.duration = 0.24
       ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-      panel.animator().setFrame(from.offsetBy(dx: 0, dy: -18), display: true)
+      panel.animator().setFrame(from.offsetBy(dx: 0, dy: 18), display: true)
       panel.animator().alphaValue = 0
     }, completionHandler: { [weak self] in
       guard let self = self, self.gen == mine else { return }
@@ -513,6 +531,10 @@ final class RequestCards: NSObject {
   }
 
   func has(_ tag: String) -> Bool { cards.contains { $0.tag == tag } }
+
+  /// Room the waiting requests take up in the corner, and a call when that changes.
+  var stackHeight: CGFloat { CGFloat(cards.count) * (h + gap) }
+  var onStackChange: (() -> Void)?
 
   func slot(_ i: Int) -> NSRect {
     let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
@@ -725,6 +747,7 @@ final class RequestCards: NSObject {
     decline.target = self; decline.action = #selector(tapped(_:)); decline.identifier = NSUserInterfaceItemIdentifier("decline|" + tag)
     open.target = self; open.action = #selector(tapped(_:)); open.identifier = NSUserInterfaceItemIdentifier("open|" + tag)
     cards.append(card)
+    onStackChange?()
 
     // Slide in from the right edge and fade up, with one soft overshoot.
     let to = slot(cards.count - 1)
@@ -759,6 +782,7 @@ final class RequestCards: NSObject {
   func close(_ tag: String) {
     guard let i = cards.firstIndex(where: { $0.tag == tag }) else { return }
     let card = cards.remove(at: i)
+    onStackChange?()
     let p = card.panel
     if calm { p.orderOut(nil) } else {
       let from = p.frame
@@ -1281,6 +1305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
   func applicationDidFinishLaunching(_ n: Notification) {
     // Stop macOS from napping the app, so it stays reachable.
     activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "Stay reachable for Beam")
+    popup.stackAbove = { [weak self] in self?.requests.stackHeight ?? 0 }
+    requests.onStackChange = { [weak self] in self?.popup.restack() }
     buildMainMenu()
     buildWindow()
     buildStatusItem()
